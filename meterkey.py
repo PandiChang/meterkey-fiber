@@ -493,21 +493,37 @@ class MeterKeyStore:
                                            "pending settlement for this "
                                            "Idempotency-Key has a different amount")
                         invoice_addr = pending["invoice"]
-                        payment_hash = pending["payment_hash"]
+                        payment_hash = pending.get("payment_hash")
                     else:
                         inv = seller_node.new_invoice(
                             amount, f"MeterKey topup {key_id}")
                         invoice_addr = inv.get("invoice_address") or inv.get("invoice")
-                        sent = buyer_node.send_payment_invoice(invoice_addr)
-                        payment_hash = sent.get("payment_hash")
-                        if not payment_hash:
-                            raise FiberError("send_payment returned no "
-                                             "payment_hash; outcome unknown")
+                        # Persist pending BEFORE sending: if send succeeds
+                        # but its response is lost (timeout/crash), a retry
+                        # must reconcile this invoice, never pay a second.
+                        payment_hash = inv.get("payment_hash")
                         self._pending_topups[pending_key] = {
                             "invoice": invoice_addr,
                             "payment_hash": payment_hash,
                             "amount_shannon": amount}
                         self._save_locked()
+                        sent = buyer_node.send_payment_invoice(invoice_addr)
+                        sent_hash = sent.get("payment_hash")
+                        if not sent_hash:
+                            raise FiberError("send_payment returned no "
+                                             "payment_hash; outcome unknown")
+                        if payment_hash and sent_hash != payment_hash:
+                            raise FiberError("send_payment payment_hash "
+                                             "mismatch; outcome unknown")
+                        payment_hash = sent_hash
+                        self._pending_topups[pending_key]["payment_hash"] = payment_hash
+                        self._save_locked()
+                    if not payment_hash:
+                        # Pending from a crashed attempt with no hash to
+                        # reconcile against: fail safe, never re-send.
+                        raise FiberError("pending settlement has no "
+                                         "payment_hash; outcome unknown, "
+                                         "refusing to re-pay")
                     fiber_proof = confirm_payment(
                         buyer_node, seller_node, payment_hash, invoice_addr,
                         expected_amount=amount,
@@ -520,6 +536,22 @@ class MeterKeyStore:
                         self._pending_topups.pop(pending_key, None)
                         self._save_locked()
                     raise ApiError(502, "fiber_settlement_failed", str(e))
+                # Crash-window guard: ledger append persists before the
+                # idempotency record; if we died between the two, a retry
+                # reconciles the same payment_hash — never credit twice.
+                if any(e.get("payment_hash") == fiber_proof["payment_hash"]
+                       and e["type"] == "topup_fiber_testnet"
+                       for e in self.ledger):
+                    self._save_locked()
+                    return {"key_id": key_id, "topped_up_shannon": amount,
+                            "topped_up_ckb": shannon_to_ckb(amount),
+                            "balance_shannon": record["balance_shannon"],
+                            "balance_ckb": shannon_to_ckb(record["balance_shannon"]),
+                            "ledger_seq": self.ledger[-1]["seq"],
+                            "tx_hash": None,
+                            "payment_hash": fiber_proof["payment_hash"],
+                            "settlement": "fiber_testnet_channel",
+                            "idempotent_replay": True}
             record["balance_shannon"] += amount
             entry = self._append_ledger({
                 "type": "topup_fiber_testnet" if fiber_proof else "topup_simulated", "key_id": key_id, "product_id": record["product_id"],
@@ -670,6 +702,10 @@ class MeterKeyStore:
             return response
 
     # -- dashboard / ledger --------------------------------------------------
+    def list_products(self) -> list:
+        with self.lock:
+            return [dict(p) for p in self.products.values()]
+
     def dashboard(self) -> dict:
         with self.lock:
             calls = [e for e in self.ledger if e["type"] == "api_call"]
@@ -988,7 +1024,7 @@ def make_handler(store: MeterKeyStore):
                     store.check_seller(self.headers.get("X-Seller-Token"))
                     self._json(200, store.dashboard())
                 elif path == "/api/products":
-                    self._json(200, {"products": store.dashboard()["products"]})
+                    self._json(200, {"products": store.list_products()})
                 elif path == "/api/me":
                     self._json(200, store.key_status(self._raw_key()))
                 elif path == "/api/ledger":
@@ -1124,8 +1160,10 @@ def main():
     args = parser.parse_args()
     seller_token = os.environ.get("METERKEY_SELLER_TOKEN")
     if args.host not in ("127.0.0.1", "localhost", "::1") and not seller_token:
-        print("WARNING: binding beyond loopback without METERKEY_SELLER_TOKEN "
-              "exposes seller endpoints. Set a token. Demo only.")
+        # Fail closed: tokenless seller endpoints (mint keys, refund,
+        # ledger) must never be reachable beyond loopback.
+        raise SystemExit("refusing to bind beyond loopback without "
+                         "METERKEY_SELLER_TOKEN")
     fiber = None
     buyer_rpc = os.environ.get("METERKEY_FIBER_BUYER_RPC")
     seller_rpc = os.environ.get("METERKEY_FIBER_SELLER_RPC")

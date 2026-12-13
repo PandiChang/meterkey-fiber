@@ -288,6 +288,7 @@ class HttpTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.server.shutdown()
+        cls.server.server_close()
 
     def req(self, method, path, body=None, headers=None):
         request = urllib.request.Request(
@@ -397,6 +398,23 @@ class HttpTest(unittest.TestCase):
         self.assertIn("unsupported_transfer_encoding", response)
         _, _, body = self.req("GET", "/api/dashboard")
         self.assertEqual(json.loads(body)["total_calls"], before)
+
+
+    def test_dns_rebinding_host_rejected(self):
+        # Hostile Host (rebound name) must be refused even though the
+        # socket itself is loopback; loopback names still work.
+        status, _, body = self.req("GET", "/api/dashboard",
+                                   headers={"Host": "evil.example"})
+        self.assertEqual(status, 403)
+        self.assertEqual(json.loads(body)["error"]["code"], "invalid_host")
+        status, _, _ = self.req("POST", "/api/keys",
+                                {"product_id": "x", "buyer_label": "y"},
+                                {"Host": "evil.example",
+                                 "Origin": "http://evil.example"})
+        self.assertEqual(status, 403)
+        status, _, _ = self.req("GET", "/health",
+                                headers={"Host": f"localhost:{self.port}"})
+        self.assertEqual(status, 200)
 
 
 if __name__ == "__main__":

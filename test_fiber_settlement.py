@@ -347,3 +347,130 @@ class MutualReviewP0Test(unittest.TestCase):
                 store.topup(issued["key_id"], bad, "t-bad")
         self.assertEqual(
             store.key_status(issued["meter_key"])["balance_shannon"], 0)
+
+
+class MutualReviewP1Test(unittest.TestCase):
+    """迎娣 #336 23:28 P1 七项回归。"""
+
+    def test_pending_not_cleared_by_failed_substring(self):
+        # Timeout message contains the word Failed (in the status text)
+        # but outcome is unknown: pending must survive, retry reconciles.
+        buyer = FakeBuyer(status="Failed-ish still pending")
+        store, issued = fiber_store(buyer=buyer, fiber_timeout_s=0.2)
+        with self.assertRaises(ApiError):
+            store.topup(issued["key_id"], "0.05", "t-sub")
+        self.assertEqual(len(store._pending_topups), 1)
+        buyer.status = "Success"
+        r = store.topup(issued["key_id"], "0.05", "t-sub")
+        self.assertEqual(r["balance_shannon"], 5_000_000)
+        self.assertEqual(len(buyer.paid), 1)  # never re-paid
+
+    def test_definitive_failure_clears_pending(self):
+        buyer = FakeBuyer(status="Failed")
+        store, issued = fiber_store(buyer=buyer)
+        with self.assertRaises(ApiError):
+            store.topup(issued["key_id"], "0.05", "t-def")
+        self.assertEqual(len(store._pending_topups), 0)
+
+    def test_verify_incremental_dashboard_full_verify(self):
+        store, issued = fiber_store()
+        store.topup(issued["key_id"], "0.05", "t-v")
+        store.call_api(issued["meter_key"], "weather", {})
+        self.assertTrue(store.dashboard()["chain"]["valid"])
+        # Tamper an already-verified prefix entry: hot-path incremental
+        # check trusts the verified prefix, full verify must catch it.
+        store.ledger[0]["amount_shannon"] = 1
+        self.assertFalse(store.verify_chain()["valid"])
+        self.assertEqual(store.verify_chain()["broken_at_seq"], 1)
+
+    def test_rpc_malformed_payloads_raise_fiber_error_not_type_error(self):
+        import fiber_client
+        for payload in (b'["error"]', b'"error"', b"123", b"null",
+                        b'{"error": {"message": "boom"}}'):
+            class Resp:
+                def __enter__(self): return self
+                def __exit__(self, *a): pass
+                def read(self, _p=payload): return _p
+            orig = fiber_client.urllib.request.urlopen
+            fiber_client.urllib.request.urlopen = lambda *a, **k: Resp()
+            try:
+                with self.assertRaises(FiberError):
+                    FiberNode("http://127.0.0.1:8227").call("node_info")
+            finally:
+                fiber_client.urllib.request.urlopen = orig
+
+    def test_readme_paths_match_flat_repo_layout(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "README.md"), encoding="utf-8") as f:
+            readme = f.read()
+        self.assertNotIn("cd demo", readme)
+        self.assertIn("python3 -m unittest test_meterkey "
+                      "test_fiber_settlement", readme)
+
+    def test_no_silently_skipped_tests(self):
+        import test_fiber_settlement
+        import test_meterkey
+        count = 0
+        for mod in (test_meterkey, test_fiber_settlement):
+            for name in dir(mod):
+                obj = getattr(mod, name)
+                if isinstance(obj, type) and issubclass(obj, unittest.TestCase):
+                    self.assertFalse(getattr(obj, "__unittest_skip__", False),
+                                     f"{name} is skipped")
+                    count += len([m for m in dir(obj)
+                                  if m.startswith("test_")])
+        self.assertGreaterEqual(count, 45)
+
+    def test_settlement_poll_does_not_hold_global_lock(self):
+        import threading
+        import time
+        entered, release = threading.Event(), threading.Event()
+
+        class SlowBuyer(FakeBuyer):
+            def get_payment(self, payment_hash):
+                entered.set()
+                release.wait(5)
+                return {"status": "Success"}
+
+        store, issued = fiber_store(buyer=SlowBuyer(), fiber_timeout_s=10)
+        result = {}
+        t = threading.Thread(
+            target=lambda: result.update(
+                store.topup(issued["key_id"], "0.05", "t-slow")))
+        t.start()
+        self.assertTrue(entered.wait(5))
+        start = time.time()
+        dash = store.dashboard()  # must not wait for the 120s-class poll
+        self.assertLess(time.time() - start, 1.0)
+        self.assertEqual(dash["mode"], "fiber_testnet")
+        release.set()
+        t.join(5)
+        self.assertEqual(result["balance_shannon"], 5_000_000)
+
+    def test_refund_pending_freezes_key_but_not_store(self):
+        import threading
+        entered, release = threading.Event(), threading.Event()
+
+        class SlowSeller(FakeSeller):
+            def get_payment(self, payment_hash):
+                entered.set()
+                release.wait(5)
+                return {"status": "Success"}
+
+        store, issued = fiber_store(seller=SlowSeller(), fiber_timeout_s=10)
+        store.topup(issued["key_id"], "0.05", "t-rf")
+        result = {}
+        t = threading.Thread(
+            target=lambda: result.update(
+                store.refund_unspent(issued["key_id"])))
+        t.start()
+        self.assertTrue(entered.wait(5))
+        # Key frozen (no double-spend of the refunding balance)...
+        with self.assertRaises(ApiError) as ctx:
+            store.call_api(issued["meter_key"], "weather", {})
+        self.assertEqual(ctx.exception.code, "refund_pending")
+        # ...but the rest of the store stays responsive.
+        self.assertEqual(store.dashboard()["mode"], "fiber_testnet")
+        release.set()
+        t.join(5)
+        self.assertEqual(result["balance_shannon"], 0)

@@ -136,7 +136,7 @@ class MeterKeyStore:
         self.rate_limit_per_min = rate_limit_per_min
         self.fiber_timeout_s = fiber_timeout_s
         self._call_times: dict[str, deque] = {}
-        self._chain_cache: tuple[int, str, dict] | None = None
+        self._chain_cache: tuple[int, str] | None = None  # (verified_len, head_hash)
 
     @property
     def mode(self) -> str:
@@ -228,27 +228,45 @@ class MeterKeyStore:
                                sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         entry["hash"] = hashlib.sha256(canonical.encode()).hexdigest()
         self.ledger.append(entry)
+        # Appends extend a verified prefix by construction: advance the
+        # incremental cache so dashboard/ledger reads stay O(1)/O(new)
+        # instead of re-hashing the whole chain on every refresh.
+        if self._chain_cache and self._chain_cache[0] == len(self.ledger) - 1 \
+                and self._chain_cache[1] == prev_hash:
+            self._chain_cache = (len(self.ledger), entry["hash"])
         self._save_locked()
         return entry
 
-    def verify_chain(self) -> dict:
-        # Full O(n) re-verification under the lock (RLock: dashboard already
-        # holds it). Detects edits/deletions of non-tail entries; tail
-        # truncation is only detectable against an externally anchored
-        # head_hash, which this returns for that purpose.
+    def verify_chain(self, full=True) -> dict:
+        # full=True (default, /api/verify, state load): O(n) re-verification
+        # of every entry; detects edits/deletions of non-tail entries.
+        # full=False (dashboard/ledger hot paths): verify only entries
+        # appended since the last verified prefix (cache), O(new).
+        # Tail truncation is only detectable against an externally
+        # anchored head_hash, which this returns for that purpose.
         with self.lock:
-            return self._verify_chain_locked()
+            return self._verify_chain_locked(full=full)
 
-    def _verify_chain_locked(self) -> dict:
-        prev = "0" * 64
-        for entry in self.ledger:
+    def _verify_chain_locked(self, full=True) -> dict:
+        start, prev = 0, "0" * 64
+        if not full and self._chain_cache:
+            cached_len, cached_head = self._chain_cache
+            if 0 < cached_len <= len(self.ledger) \
+                    and self.ledger[cached_len - 1]["hash"] == cached_head:
+                start, prev = cached_len, cached_head
+            elif cached_len == 0:
+                start, prev = 0, "0" * 64
+        for entry in self.ledger[start:]:
             if entry["prev_hash"] != prev:
+                self._chain_cache = None
                 return {"valid": False, "entries": len(self.ledger), "broken_at_seq": entry["seq"]}
             canonical = json.dumps({k: entry[k] for k in sorted(entry) if k != "hash"},
                                    sort_keys=True, separators=(",", ":"), ensure_ascii=False)
             if hashlib.sha256(canonical.encode()).hexdigest() != entry["hash"]:
+                self._chain_cache = None
                 return {"valid": False, "entries": len(self.ledger), "broken_at_seq": entry["seq"]}
             prev = entry["hash"]
+        self._chain_cache = (len(self.ledger), prev)
         return {"valid": True, "entries": len(self.ledger), "head_hash": prev}
 
     # -- products & keys ---------------------------------------------------
@@ -386,7 +404,11 @@ class MeterKeyStore:
         """Refund the key's whole unspent balance and zero it.
 
         Fiber mode: keysend from seller node back to buyer node, credited
-        only on payment Success. Simulated: ledger entry only, labelled."""
+        only on payment Success. Simulated: ledger entry only, labelled.
+        The (up to fiber_timeout_s) payment poll runs OUTSIDE the store
+        lock so one slow settlement cannot freeze every other call for
+        120s; while a refund is pending the key is frozen for calls and
+        top-ups, so the refunded amount cannot be spent meanwhile."""
         if not isinstance(key_id, str):
             raise ApiError(400, "invalid_field", "key_id must be a string")
         with self.lock:
@@ -397,78 +419,107 @@ class MeterKeyStore:
             if amount <= 0:
                 return {"key_id": key_id, "refunded_shannon": 0,
                         "balance_shannon": 0, "settlement": self.mode}
-            proof = None
-            if self.fiber:
-                from fiber_client import FiberError, _status_of
-                buyer_node, seller_node = self.fiber
-                try:
-                    pending = self._pending_refunds.get(key_id)
-                    if pending:
-                        if pending["amount_shannon"] != amount:
-                            raise FiberError(
-                                "a refund intent for a different amount is "
-                                "already pending; refusing to send another")
-                        ph = pending.get("payment_hash")
-                        if not ph:
-                            # Intent was persisted before a previous send
-                            # whose outcome is unknown (response lost /
-                            # crash). Re-sending could double-refund:
-                            # fail safe, reconcile manually on the node.
-                            raise FiberError(
-                                "refund intent pending with unknown outcome; "
-                                "refusing to re-send (check seller node "
-                                "payments before clearing the intent)")
-                        # else: reconcile the SAME payment, never re-send
-                    else:
-                        buyer_pubkey = buyer_node.node_info().get("pubkey")
-                        if not buyer_pubkey:
-                            raise FiberError("buyer node_info returned no pubkey")
-                        # Persist intent BEFORE sending: if the keysend is
-                        # accepted but its response is lost, a retry sees
-                        # the intent and refuses to double-refund.
-                        self._pending_refunds[key_id] = {
-                            "payment_hash": None, "amount_shannon": amount,
-                            "state": "intent"}
-                        self._save_locked()
-                        sent = seller_node.send_keysend(buyer_pubkey, amount)
-                        ph = sent.get("payment_hash")
-                        if not ph:
-                            raise FiberError("refund keysend returned no "
-                                             "payment_hash; outcome unknown, "
-                                             "intent kept, will not re-send")
-                        self._pending_refunds[key_id] = {
-                            "payment_hash": ph, "amount_shannon": amount,
-                            "state": "sent"}
-                        self._save_locked()
-                    deadline = time.time() + self.fiber_timeout_s
-                    status = _status_of(seller_node.get_payment(ph))
-                    while status not in ("Success", "Failed"):
-                        if time.time() >= deadline:
-                            raise FiberError(
-                                f"refund payment {ph} still {status}; balance "
-                                "unchanged, retry refund to reconcile same payment")
-                        time.sleep(2)
-                        status = _status_of(seller_node.get_payment(ph))
-                    if status != "Success":
-                        self._pending_refunds.pop(key_id, None)
-                        self._save_locked()
-                        raise FiberError(f"refund payment {ph} Failed; balance unchanged")
-                    proof = ph
+            if not self.fiber:
+                record["balance_shannon"] = 0
+                entry = self._append_ledger({
+                    "type": "refund_simulated", "key_id": key_id,
+                    "product_id": record["product_id"],
+                    "amount_shannon": -amount, "balance_after_shannon": 0,
+                    "payment_hash": None,
+                    "note": "Simulated refund: ledger only, no funds moved."})
+                return {"key_id": key_id, "refunded_shannon": amount,
+                        "refunded_ckb": shannon_to_ckb(amount),
+                        "balance_shannon": 0, "payment_hash": None,
+                        "settlement": "simulated", "ledger_seq": entry["seq"]}
+            from fiber_client import FiberError
+            buyer_node, seller_node = self.fiber
+            try:
+                pending = self._pending_refunds.get(key_id)
+                if pending:
+                    if pending["amount_shannon"] != amount:
+                        raise FiberError(
+                            "a refund intent for a different amount is "
+                            "already pending; refusing to send another")
+                    ph = pending.get("payment_hash")
+                    if not ph:
+                        # Intent persisted before a previous send whose
+                        # outcome is unknown: re-sending could
+                        # double-refund. Fail safe, reconcile manually.
+                        raise FiberError(
+                            "refund intent pending with unknown outcome; "
+                            "refusing to re-send (check seller node "
+                            "payments before clearing the intent)")
+                    # else: reconcile the SAME payment, never re-send
+                else:
+                    buyer_pubkey = buyer_node.node_info().get("pubkey")
+                    if not buyer_pubkey:
+                        raise FiberError("buyer node_info returned no pubkey")
+                    # Persist intent BEFORE sending (see above).
+                    self._pending_refunds[key_id] = {
+                        "payment_hash": None, "amount_shannon": amount,
+                        "state": "intent"}
+                    self._save_locked()
+                    sent = seller_node.send_keysend(buyer_pubkey, amount)
+                    ph = sent.get("payment_hash")
+                    if not ph:
+                        raise FiberError("refund keysend returned no "
+                                         "payment_hash; outcome unknown, "
+                                         "intent kept, will not re-send")
+                    self._pending_refunds[key_id] = {
+                        "payment_hash": ph, "amount_shannon": amount,
+                        "state": "sent"}
+                    self._save_locked()
+            except FiberError as e:
+                raise ApiError(502, "fiber_refund_failed", str(e))
+        # Poll outside the lock (bounded by fiber_timeout_s).
+        from fiber_client import FiberError, _status_of
+        try:
+            deadline = time.time() + self.fiber_timeout_s
+            status = _status_of(seller_node.get_payment(ph))
+            while status not in ("Success", "Failed"):
+                if time.time() >= deadline:
+                    raise FiberError(
+                        f"refund payment {ph} still {status}; balance "
+                        "unchanged, retry refund to reconcile same payment")
+                time.sleep(min(2.0, max(0.05, deadline - time.time())))
+                status = _status_of(seller_node.get_payment(ph))
+            if status != "Success":
+                with self.lock:
                     self._pending_refunds.pop(key_id, None)
-                except FiberError as e:
-                    raise ApiError(502, "fiber_refund_failed", str(e))
-            record["balance_shannon"] = 0
+                    self._save_locked()
+                raise FiberError(f"refund payment {ph} Failed; balance unchanged",
+                                 definitive=True)
+        except FiberError as e:
+            raise ApiError(502, "fiber_refund_failed", str(e))
+        with self.lock:
+            record = self.keys[key_id]
+            if key_id not in self._pending_refunds and any(
+                    e.get("payment_hash") == ph
+                    and e["type"] == "refund_fiber_testnet"
+                    for e in self.ledger):
+                # A concurrent reconciler already booked this refund.
+                return {"key_id": key_id, "refunded_shannon": amount,
+                        "refunded_ckb": shannon_to_ckb(amount),
+                        "balance_shannon": record["balance_shannon"],
+                        "payment_hash": ph,
+                        "settlement": "fiber_testnet_channel",
+                        "ledger_seq": self.ledger[-1]["seq"],
+                        "idempotent_replay": True}
+            self._pending_refunds.pop(key_id, None)
+            record["balance_shannon"] -= amount
             entry = self._append_ledger({
-                "type": "refund_fiber_testnet" if proof else "refund_simulated",
-                "key_id": key_id, "product_id": record["product_id"],
-                "amount_shannon": -amount, "balance_after_shannon": 0,
-                "payment_hash": proof,
-                "note": ("Unspent balance refunded over Fiber testnet channel (keysend Success)."
-                         if proof else "Simulated refund: ledger only, no funds moved.")})
+                "type": "refund_fiber_testnet", "key_id": key_id,
+                "product_id": record["product_id"],
+                "amount_shannon": -amount,
+                "balance_after_shannon": record["balance_shannon"],
+                "payment_hash": ph,
+                "note": "Unspent balance refunded over Fiber testnet "
+                        "channel (keysend Success)."})
             return {"key_id": key_id, "refunded_shannon": amount,
-                    "refunded_ckb": shannon_to_ckb(amount), "balance_shannon": 0,
-                    "payment_hash": proof,
-                    "settlement": "fiber_testnet_channel" if proof else "simulated",
+                    "refunded_ckb": shannon_to_ckb(amount),
+                    "balance_shannon": record["balance_shannon"],
+                    "payment_hash": ph,
+                    "settlement": "fiber_testnet_channel",
                     "ledger_seq": entry["seq"]}
 
     # -- top-up (simulated, or real Fiber testnet when wired) ----------------
@@ -478,6 +529,7 @@ class MeterKeyStore:
             raise ApiError(400, "invalid_amount", "amount_ckb must be > 0 and <= 1000 CKB per top-up")
         if idempotency_key is not None:
             idempotency_key = _clean_text(idempotency_key, "Idempotency-Key", 128)
+        fiber_proof = None
         with self.lock:
             record = self.keys.get(key_id) if isinstance(key_id, str) else None
             if record is None:
@@ -492,134 +544,148 @@ class MeterKeyStore:
                     replay["idempotent_replay"] = True
                     return replay
             if record["status"] != "active":
-                # Crediting a revoked key would trap the funds: it can never
-                # be spent. Refuse instead of silently accepting.
+                # Crediting a revoked key would trap the funds.
                 raise ApiError(403, "key_inactive",
                                "this MeterKey is revoked; top-up refused so funds are not trapped")
-            fiber_proof = None
-            if self.fiber:
-                # Real settlement: seller invoice -> buyer pays over Fiber
-                # testnet channel -> credit ONLY on Success + invoice Paid.
-                # Payment runs under the store lock: demo-scale serialisation
-                # prevents double-credit races; production would queue it.
-                # The pending record (invoice + payment_hash) is persisted
-                # BEFORE polling: if the outcome is uncertain (timeout,
-                # crash), a retry with the same Idempotency-Key reconciles
-                # the SAME payment instead of paying a second time. Without
-                # an idempotency key there is nothing to reconcile against,
-                # so fiber top-ups require one.
-                if not idempotency_key:
-                    raise ApiError(400, "idempotency_key_required",
-                                   "fiber_testnet top-up requires an "
-                                   "Idempotency-Key header so uncertain "
-                                   "settlements can be reconciled safely")
-                from fiber_client import FiberError, confirm_payment
-                buyer_node, seller_node = self.fiber
-                pending_key = (key_id, idempotency_key)
-                try:
-                    pending = self._pending_topups.get(pending_key)
-                    if pending is not None:
-                        if pending["amount_shannon"] != amount:
-                            raise ApiError(409, "idempotency_conflict",
-                                           "pending settlement for this "
-                                           "Idempotency-Key has a different amount")
-                        invoice_addr = pending["invoice"]
-                        payment_hash = pending.get("payment_hash")
-                    else:
-                        inv = seller_node.new_invoice(
-                            amount, f"MeterKey topup {key_id}")
-                        invoice_addr = inv.get("invoice_address") or inv.get("invoice")
-                        # Persist pending BEFORE sending: if send succeeds
-                        # but its response is lost (timeout/crash), a retry
-                        # must reconcile this invoice, never pay a second.
-                        payment_hash = inv.get("payment_hash")
-                        if not payment_hash:
-                            # Without the hash there is nothing to
-                            # reconcile a lost response against; refuse
-                            # BEFORE any money moves.
-                            raise FiberError("new_invoice returned no "
-                                             "payment_hash; refusing to pay "
-                                             "an unreconcilable invoice")
-                        self._pending_topups[pending_key] = {
-                            "invoice": invoice_addr,
-                            "payment_hash": payment_hash,
-                            "amount_shannon": amount}
-                        self._save_locked()
-                        sent = buyer_node.send_payment_invoice(invoice_addr)
-                        sent_hash = sent.get("payment_hash")
-                        if not sent_hash:
-                            raise FiberError("send_payment returned no "
-                                             "payment_hash; outcome unknown")
-                        if payment_hash and sent_hash != payment_hash:
-                            raise FiberError("send_payment payment_hash "
-                                             "mismatch; outcome unknown")
-                        payment_hash = sent_hash
-                        self._pending_topups[pending_key]["payment_hash"] = payment_hash
-                        self._save_locked()
+            if key_id in self._pending_refunds:
+                raise ApiError(409, "refund_pending",
+                               "a refund is pending for this key; retry after it settles")
+            if not self.fiber:
+                return self._credit_topup_locked(record, amount, None,
+                                                  idempotency_key)
+            # Real settlement: seller invoice -> buyer pays over Fiber
+            # testnet channel -> credit ONLY on Success + invoice Paid.
+            # Pending is persisted BEFORE sending; the confirm poll (up
+            # to fiber_timeout_s) runs OUTSIDE the lock so a slow
+            # settlement cannot freeze all other calls for 120s. A
+            # concurrent retry reconciles the SAME payment_hash and the
+            # credit phase re-checks idempotency + ledger, so it can
+            # never double-pay or double-credit.
+            if not idempotency_key:
+                raise ApiError(400, "idempotency_key_required",
+                               "fiber_testnet top-up requires an "
+                               "Idempotency-Key header so uncertain "
+                               "settlements can be reconciled safely")
+            from fiber_client import FiberError
+            buyer_node, seller_node = self.fiber
+            pending_key = (key_id, idempotency_key)
+            try:
+                pending = self._pending_topups.get(pending_key)
+                if pending is not None:
+                    if pending["amount_shannon"] != amount:
+                        raise ApiError(409, "idempotency_conflict",
+                                       "pending settlement for this "
+                                       "Idempotency-Key has a different amount")
+                    invoice_addr = pending["invoice"]
+                    payment_hash = pending.get("payment_hash")
+                else:
+                    inv = seller_node.new_invoice(
+                        amount, f"MeterKey topup {key_id}")
+                    invoice_addr = inv.get("invoice_address") or inv.get("invoice")
+                    payment_hash = inv.get("payment_hash")
                     if not payment_hash:
-                        # Pending from a crashed attempt with no hash to
-                        # reconcile against: fail safe, never re-send.
-                        raise FiberError("pending settlement has no "
-                                         "payment_hash; outcome unknown, "
-                                         "refusing to re-pay")
-                    fiber_proof = confirm_payment(
-                        buyer_node, seller_node, payment_hash, invoice_addr,
-                        expected_amount=amount,
-                        timeout_s=self.fiber_timeout_s, poll_s=0.5)
-                    self._pending_topups.pop(pending_key, None)
-                except FiberError as e:
-                    if "Failed" in str(e) or "Cancelled" in str(e) or "Expired" in str(e):
-                        # Definitive failure: clear pending so a fresh
-                        # attempt with the same key may proceed.
-                        self._pending_topups.pop(pending_key, None)
-                        self._save_locked()
-                    raise ApiError(502, "fiber_settlement_failed", str(e))
-                # Crash-window guard: ledger append persists before the
-                # idempotency record; if we died between the two, a retry
-                # reconciles the same payment_hash — never credit twice.
-                if any(e.get("payment_hash") == fiber_proof["payment_hash"]
-                       and e["type"] == "topup_fiber_testnet"
-                       for e in self.ledger):
+                        raise FiberError("new_invoice returned no "
+                                         "payment_hash; refusing to pay "
+                                         "an unreconcilable invoice")
+                    self._pending_topups[pending_key] = {
+                        "invoice": invoice_addr,
+                        "payment_hash": payment_hash,
+                        "amount_shannon": amount}
                     self._save_locked()
-                    return {"key_id": key_id, "topped_up_shannon": amount,
-                            "topped_up_ckb": shannon_to_ckb(amount),
-                            "balance_shannon": record["balance_shannon"],
-                            "balance_ckb": shannon_to_ckb(record["balance_shannon"]),
-                            "ledger_seq": self.ledger[-1]["seq"],
-                            "tx_hash": None,
-                            "payment_hash": fiber_proof["payment_hash"],
-                            "settlement": "fiber_testnet_channel",
-                            "idempotent_replay": True}
-            record["balance_shannon"] += amount
-            entry = self._append_ledger({
-                "type": "topup_fiber_testnet" if fiber_proof else "topup_simulated", "key_id": key_id, "product_id": record["product_id"],
-                "amount_shannon": amount, "balance_after_shannon": record["balance_shannon"],
-                "channel": "fiber_testnet_channel" if fiber_proof else "simulated_fiber_channel",
-                "tx_hash": None,
-                "payment_hash": fiber_proof["payment_hash"] if fiber_proof else None,
-                "fiber_invoice": fiber_proof["invoice"] if fiber_proof else None,
-                "note": ("Settled over Fiber testnet channel (invoice Paid); "
-                         "channel funding is on-chain, this payment is off-chain."
-                         if fiber_proof else
-                         "Simulated top-up: no Fiber node, no on-chain transaction.")})
-            response = {"key_id": key_id, "topped_up_shannon": amount,
+                    sent = buyer_node.send_payment_invoice(invoice_addr)
+                    sent_hash = sent.get("payment_hash")
+                    if not sent_hash:
+                        raise FiberError("send_payment returned no "
+                                         "payment_hash; outcome unknown")
+                    if sent_hash != payment_hash:
+                        raise FiberError("send_payment payment_hash "
+                                         "mismatch; outcome unknown")
+                    self._pending_topups[pending_key]["payment_hash"] = sent_hash
+                    self._save_locked()
+                if not payment_hash:
+                    raise FiberError("pending settlement has no "
+                                     "payment_hash; outcome unknown, "
+                                     "refusing to re-pay")
+            except FiberError as e:
+                raise ApiError(502, "fiber_settlement_failed", str(e))
+        # Confirm outside the lock.
+        from fiber_client import FiberError, confirm_payment
+        try:
+            fiber_proof = confirm_payment(
+                buyer_node, seller_node, payment_hash, invoice_addr,
+                expected_amount=amount,
+                timeout_s=self.fiber_timeout_s, poll_s=0.5)
+        except FiberError as e:
+            if e.definitive:
+                # Known-dead payment/invoice: clear pending so a fresh
+                # attempt with the same key may proceed. Branch on the
+                # structured flag, never on message substrings (a
+                # timeout message mentioning "Failed" must not clear).
+                with self.lock:
+                    self._pending_topups.pop(pending_key, None)
+                    self._save_locked()
+            raise ApiError(502, "fiber_settlement_failed", str(e))
+        with self.lock:
+            self._pending_topups.pop(pending_key, None)
+            record = self.keys[key_id]
+            prior = self._topup_idempotency.get((key_id, idempotency_key))
+            if prior is not None:
+                replay = json.loads(json.dumps(prior["response"]))
+                replay["idempotent_replay"] = True
+                self._save_locked()
+                return replay
+            # Crash-window guard: a previous attempt may have booked
+            # this payment_hash before dying; never credit twice.
+            if any(e.get("payment_hash") == fiber_proof["payment_hash"]
+                   and e["type"] == "topup_fiber_testnet"
+                   for e in self.ledger):
+                self._save_locked()
+                return {"key_id": key_id, "topped_up_shannon": amount,
                         "topped_up_ckb": shannon_to_ckb(amount),
                         "balance_shannon": record["balance_shannon"],
                         "balance_ckb": shannon_to_ckb(record["balance_shannon"]),
-                        "ledger_seq": entry["seq"], "tx_hash": None,
-                        "payment_hash": fiber_proof["payment_hash"] if fiber_proof else None,
-                        "settlement": "fiber_testnet_channel" if fiber_proof else "simulated",
-                        "idempotent_replay": False}
-            if idempotency_key:
-                if len(self._topup_idempotency) >= 10_000:  # bounded, FIFO evict
-                    self._topup_idempotency.pop(next(iter(self._topup_idempotency)))
-                self._topup_idempotency[(key_id, idempotency_key)] = {
-                    "amount_shannon": amount,
-                    "response": json.loads(json.dumps(response))}
-                self._save_locked()  # idempotency + pending-clear must persist
-            elif self.fiber:
-                self._save_locked()
-            return response
+                        "ledger_seq": self.ledger[-1]["seq"], "tx_hash": None,
+                        "payment_hash": fiber_proof["payment_hash"],
+                        "settlement": "fiber_testnet_channel",
+                        "idempotent_replay": True}
+            return self._credit_topup_locked(record, amount, fiber_proof,
+                                              idempotency_key)
+
+    def _credit_topup_locked(self, record, amount, fiber_proof,
+                              idempotency_key) -> dict:
+        key_id = record["key_id"]
+        record["balance_shannon"] += amount
+        entry = self._append_ledger({
+            "type": "topup_fiber_testnet" if fiber_proof else "topup_simulated",
+            "key_id": key_id, "product_id": record["product_id"],
+            "amount_shannon": amount,
+            "balance_after_shannon": record["balance_shannon"],
+            "channel": "fiber_testnet_channel" if fiber_proof else "simulated_fiber_channel",
+            "tx_hash": None,
+            "payment_hash": fiber_proof["payment_hash"] if fiber_proof else None,
+            "fiber_invoice": fiber_proof["invoice"] if fiber_proof else None,
+            "note": ("Settled over Fiber testnet channel (invoice Paid); "
+                     "channel funding is on-chain, this payment is off-chain."
+                     if fiber_proof else
+                     "Simulated top-up: no Fiber node, no on-chain transaction.")})
+        response = {"key_id": key_id, "topped_up_shannon": amount,
+                    "topped_up_ckb": shannon_to_ckb(amount),
+                    "balance_shannon": record["balance_shannon"],
+                    "balance_ckb": shannon_to_ckb(record["balance_shannon"]),
+                    "ledger_seq": entry["seq"], "tx_hash": None,
+                    "payment_hash": fiber_proof["payment_hash"] if fiber_proof else None,
+                    "settlement": "fiber_testnet_channel" if fiber_proof else "simulated",
+                    "idempotent_replay": False}
+        if idempotency_key:
+            if len(self._topup_idempotency) >= 10_000:  # bounded, FIFO evict
+                self._topup_idempotency.pop(next(iter(self._topup_idempotency)))
+            self._topup_idempotency[(key_id, idempotency_key)] = {
+                "amount_shannon": amount,
+                "response": json.loads(json.dumps(response))}
+            self._save_locked()  # idempotency + pending-clear must persist
+        elif self.fiber:
+            self._save_locked()
+        return response
 
     # -- metered call --------------------------------------------------------
     @staticmethod
@@ -645,6 +711,11 @@ class MeterKeyStore:
             idempotency_key = _clean_text(idempotency_key, "Idempotency-Key", 128)
         with self.lock:
             record = self._auth(raw_key)
+            if record["key_id"] in self._pending_refunds:
+                # Frozen while a refund of the whole balance is settling
+                # outside the lock: spending now would double-spend it.
+                raise ApiError(409, "refund_pending",
+                               "a refund is pending for this key; retry after it settles")
             product = self.products[record["product_id"]]
             if endpoint not in product["endpoints"]:
                 raise ApiError(403, "endpoint_not_in_product",
@@ -819,7 +890,7 @@ class MeterKeyStore:
                 "outstanding_balance_shannon": sum(k["balance_shannon"] for k in self.keys.values()),
                 "per_endpoint": per_endpoint,
                 "ledger_entries": len(self.ledger),
-                "chain": self.verify_chain(),
+                "chain": self.verify_chain(full=False),
                 "recent_ledger": [dict(e) for e in self.ledger[-20:]][::-1]}
 
     def ledger_page(self, limit: int, offset: int) -> dict:
@@ -830,7 +901,7 @@ class MeterKeyStore:
         with self.lock:
             page = self.ledger[offset:offset + limit]
             return {"entries": [dict(e) for e in page], "total": len(self.ledger),
-                    "limit": limit, "offset": offset, "chain": self.verify_chain()}
+                    "limit": limit, "offset": offset, "chain": self.verify_chain(full=False)}
 
 
 def seeded_store(**kwargs) -> MeterKeyStore:
@@ -981,7 +1052,14 @@ refresh();
 """
 
 
-def make_handler(store: MeterKeyStore):
+def make_handler(store: MeterKeyStore, allowed_hosts=None):
+    # DNS-rebinding guard: binding loopback is not enough — a hostile
+    # site whose name re-resolves to 127.0.0.1 reaches this server with
+    # its own Host/Origin pair, which the same-origin check alone would
+    # accept. Only loopback Host names (plus an explicitly configured
+    # bind host) are served.
+    allowed = {h.lower() for h in (allowed_hosts or
+                                    ("127.0.0.1", "localhost", "::1"))}
     class Handler(BaseHTTPRequestHandler):
         server_version = "MeterKey"
         sys_version = ""
@@ -1030,6 +1108,16 @@ def make_handler(store: MeterKeyStore):
                 raise ApiError(400, "unsupported_transfer_encoding",
                                "chunked transfer encoding is not supported; send Content-Length")
 
+        def _check_host(self):
+            host = (self.headers.get("Host") or "").strip().lower()
+            if host.startswith("["):  # [::1]:8765
+                name = host[1:].split("]", 1)[0]
+            else:
+                name = host.rsplit(":", 1)[0] if ":" in host else host
+            if name not in allowed:
+                raise ApiError(403, "invalid_host",
+                               "Host header is not a loopback name")
+
         def _check_origin(self):
             # CSRF guard: a cross-origin browser POST carries Origin; our
             # own dashboard is same-origin. Non-browser clients send none.
@@ -1074,6 +1162,7 @@ def make_handler(store: MeterKeyStore):
         # -- routing --------------------------------------------------------
         def do_GET(self):
             try:
+                self._check_host()
                 self._reject_transfer_encoding()
                 parsed = urlparse(self.path)
                 path, query = parsed.path.rstrip("/") or "/", parse_qs(parsed.query)
@@ -1108,6 +1197,7 @@ def make_handler(store: MeterKeyStore):
         def do_POST(self):
             try:
                 self._reject_transfer_encoding()
+                self._check_host()
                 self._check_origin()
                 path = urlparse(self.path).path.rstrip("/") or "/"
                 if path == "/api/products":
@@ -1185,6 +1275,14 @@ def make_handler(store: MeterKeyStore):
             self._json(200, result, headers)
 
         def do_HEAD(self):
+            try:
+                self._check_host()
+            except ApiError:
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
             # Mirror GET route existence (no side effects, never a body):
             # unknown paths must not report 200.
             path = urlparse(self.path).path.rstrip("/") or "/"
@@ -1248,7 +1346,9 @@ def main():
         print(f"Fiber testnet settlement ON: buyer={buyer_rpc} seller={seller_rpc}")
     store = seeded_store(fiber_settlement=fiber, seller_token=seller_token,
                          state_file=args.state_file)
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(store))
+    hosts = {"127.0.0.1", "localhost", "::1", args.host.lower()}
+    server = ThreadingHTTPServer((args.host, args.port),
+                                 make_handler(store, allowed_hosts=hosts))
     print(f"MeterKey demo mode={store.mode} at http://{args.host}:{args.port}/"
           "  — Ctrl+C to stop")
     try:

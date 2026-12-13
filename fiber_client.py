@@ -19,7 +19,15 @@ from urllib.parse import urlparse
 
 
 class FiberError(Exception):
-    pass
+    """definitive=True means the payment/invoice is known dead (Failed /
+    Cancelled / Expired), so a pending record may be cleared and a fresh
+    attempt allowed. Anything else is outcome-unknown: pending must be
+    kept and reconciled, never blindly re-sent. Callers must branch on
+    this flag, never on substrings of the message."""
+
+    def __init__(self, message, definitive=False):
+        super().__init__(message)
+        self.definitive = definitive
 
 
 def _hex(n: int) -> str:
@@ -50,13 +58,18 @@ class FiberNode:
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 payload = json.loads(resp.read().decode())
-        except (urllib.error.URLError, TimeoutError, ValueError) as e:
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError) as e:
             raise FiberError(f"fiber RPC {method} unreachable: {type(e).__name__}") from e
-        if "error" in payload and payload["error"]:
+        # Validate shape BEFORE indexing: a non-dict payload (list/str/int
+        # from a confused or hostile endpoint) must be a FiberError, not
+        # an uncaught TypeError escaping the settlement path.
+        if not isinstance(payload, dict):
+            raise FiberError(f"fiber RPC {method}: malformed response (not an object)")
+        if payload.get("error"):
             err = payload["error"]
             msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
             raise FiberError(f"fiber RPC {method} error: {msg}")
-        if not isinstance(payload, dict) or "result" not in payload:
+        if "result" not in payload:
             raise FiberError(f"fiber RPC {method}: malformed response (no result)")
         return payload["result"]
 
@@ -72,8 +85,9 @@ class FiberNode:
     def list_channels(self) -> list:
         result = self.call("list_channels")
         if isinstance(result, dict):
-            return result.get("channels", [])
-        return result or []
+            channels = result.get("channels", [])
+            return channels if isinstance(channels, list) else []
+        return result if isinstance(result, list) else []
 
     def new_invoice(self, amount_shannon: int, description: str,
                     expiry_seconds: int = 3600) -> dict:
@@ -146,7 +160,8 @@ def confirm_payment(buyer: FiberNode, seller: FiberNode, payment_hash: str,
         payment = buyer.get_payment(payment_hash)
         status = _status_of(payment)
         if status == "Failed":
-            raise FiberError(f"fiber payment {payment_hash} Failed; not crediting")
+            raise FiberError(f"fiber payment {payment_hash} Failed; not crediting",
+                             definitive=True)
         if status == "Success":
             paid_amount = _amount_of(payment)
             if (expected_amount is not None and paid_amount is not None
@@ -168,7 +183,8 @@ def confirm_payment(buyer: FiberNode, seller: FiberNode, payment_hash: str,
                         "invoice_status": "Paid", "invoice": invoice}
             if inv_status in ("Cancelled", "Expired"):
                 raise FiberError(
-                    f"seller invoice {inv_status}; not crediting")
+                    f"seller invoice {inv_status}; not crediting",
+                    definitive=True)
         if time.time() >= deadline:
             raise FiberError(
                 f"fiber payment {payment_hash} still {status or 'unknown'} "

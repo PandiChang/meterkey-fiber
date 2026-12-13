@@ -20,7 +20,7 @@
 ## Run / 运行
 
 ```bash
-cd demo
+# 在仓库根目录（文件平铺，无子目录）
 # 模拟模式（零配置）
 python3 meterkey.py --port 8765
 # 真 Fiber testnet 结算（需两个本地 fnn 节点，见下）
@@ -30,7 +30,7 @@ METERKEY_SELLER_TOKEN=<choose-a-token> \
 METERKEY_STATE_FILE=./meterkey-state.json \
 python3 meterkey.py --port 8765
 # open http://127.0.0.1:8765/
-python3 -m unittest test_meterkey test_fiber_settlement   # 39 tests
+python3 -m unittest test_meterkey test_fiber_settlement   # 54 tests
 ```
 
 Python 3.10+，零第三方依赖。默认只绑 `127.0.0.1`。设
@@ -70,7 +70,7 @@ Python 3.10+，零第三方依赖。默认只绑 `127.0.0.1`。设
 计量响应头：`X-MeterKey-Charged-Shannon` / `-Balance-Shannon` /
 `-Free-Remaining` / `-Invoice` / `-Low-Balance` / `-Mode`。
 
-## 计费与安全语义（已测，39 测试）
+## 计费与安全语义（已测，54 测试）
 
 - 金额全程整数 shannon；只接受普通十进制字符串/整数，拒 float/科学计数/
   下划线/亚 shannon。先扣免费额度再扣余额；坏请求扣费前校验永不误扣。
@@ -82,13 +82,15 @@ Python 3.10+，零第三方依赖。默认只绑 `127.0.0.1`。设
   `application/json`、同源 Origin 校验（防 CSRF）；连接超时 15s；
   chunked 明确 400；请求体 64KiB；CSP/X-Frame-Options/nosniff。
 - 结算不确定性：pending 结算记录落盘，重试对账同一 payment_hash；
-  退款同理。金额与发票/付款核对不一致拒绝入账。
+  退款同理。pending 只在结构化 definitive（Failed/Cancelled/Expired）
+  时清理，不看错误文案子串。金额核对不一致拒绝入账。
+- Host 头只接受回环名（防 DNS rebinding）；RPC 畸形响应一律 FiberError。
 
 ## 生产化缺口（诚实清单）
 
 1. 逐次扣费是预付余额账本，不是逐次通道付款（设计取舍：微额逐次上
    通道延迟/费用不划算；预付+计量是 API 计费的通行形态）。
-2. 付款期间持全局锁（demo 串行化防双入账；生产应队列化）。
-3. 账本全量校验 O(n)、状态全量重写落盘；量大需增量校验与真数据库。
+2. 结算确认轮询在锁外（不冻结其他调用）；退款 pending 期间该 key 冻结防双花。生产仍应队列化。
+3. 仪表盘/账本增量校验（只验新增条目），/api/verify 与启动仍全量 O(n)；状态全量重写落盘，量大需真数据库。
 4. 买家节点由服务方托管演示（生产应买家自持节点/钱包付 invoice）。
 5. 无 TLS/多租户/发票过期清理；绑非回环务必设卖家令牌+反代 TLS。

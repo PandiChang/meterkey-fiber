@@ -147,3 +147,30 @@
   均为 demo 已明示取舍，记录不改。新增回归测试 2 项，全量 41 测试
   全过；非回环无令牌实测拒绝启动。已同步公开仓
   PandiChang/meterkey-fiber。
+
+## 第33轮（C组大单检查，2026-12-13 20:12 CST）
+- 查了：DESIGN/RECHECK第1–32轮、demo实物、41测试实跑（-W error::ResourceWarning）、README口径。
+- P0：无代码P0；提交层P0仍在：CKBoost报名钱包连接未办、Q2/Q3字段未回读、收款币种未答复、托管链接/演示视频/截图未备（截止12-19 07:59 CST，内部12-18 20:00）。
+- P1：无新增（第32轮pending双付/崩溃双入账/非回环裸奔已修）。
+- P2已修：README测试数39→41（两处）；test_fiber_settlement未关文件警告×4改with/_dump_state；test_meterkey服务器shutdown后补server_close。复跑41/41全过、零ResourceWarning。注：公开仓meterkey-fiber需同步这三处小修。
+- 待号主：报名钱包连接（攒批）、收款问题发出确认；其余管线推进。未到改无可改（提交层缺口未清）。
+
+## 第33轮 · 互检首检 P0x4 修复（2026-12-13 23:22）
+迎娣 #336 22:58 逐条清单逐条实测：
+- P0-1 付款 pending：充值 pending 已在发送前落盘（32轮）；补强 new_invoice 无 payment_hash 时付款前拒绝。回归测试通过。
+- P0-2 退款双退：成立。原 pending 发送后落盘，响应丢失可双退。已改 intent 发送前落盘，outcome 不明拒绝重发；pending 金额不一致亦拒绝。回归测试：keysend 只发一次。
+- P0-3 真结算令牌：成立（loopback 无令牌可进真结算）。已改 main() 真结算强制 seller token + state file，缺一拒启，实测拒启信息正确。
+- P0-4 两次落盘双扣：扣费账本单次原子落盘，但幂等记录第二次落盘前崩溃可重扣。已改账本条目携带 idempotency_key+fingerprint，重放先查账本；_save_locked 补目录 fsync。回归测试通过。
+- P1 金额缺失入账：实测 None/空串均 400 拒绝、不入账，已加回归测试；其余 P1 七项待迎娣逐条。
+- 全量 45 测试全过（原41+新4）。公开仓同步 commit d5622ab/c705832。未到改无可改：P1 逐条未到、ShowUp 链接未到、报名/托管/视频/截图未备。
+
+## 第34轮 · 互检 P1 七项修复（2026-12-13 23:31 后）
+迎娣 #336 23:28 P1 七项逐条实测，全部成立并修复：
+- pending清理字符串：成立。原按错误文案子串 Failed/Cancelled/Expired 清 pending，超时文案含 Failed 字样会误清→重付风险。已改结构化 FiberError.definitive 标志（仅真 Failed/Cancelled/Expired），回归：状态文案含 Failed 的超时不清 pending、重试对账只付一次；真 Failed 清 pending。
+- verify O(n)：成立，_chain_cache 建而未用、仪表盘每次全量重哈希。已改增量校验（缓存已验前缀，append 推进缓存），仪表盘/账本 O(新增)；/api/verify 与启动加载仍全量，篡改已验前缀全量校验可抓（回归锁定）。
+- DNS rebinding：成立。只绑回环但不验 Host，恶意域名重解析到 127.0.0.1 时 Host/Origin 同源检查可绕。已加 Host 白名单（回环名+配置 bind host），GET/POST/HEAD 全验，回归 evil.example 403、localhost 放行。
+- RPC TypeError：成立。非 dict 响应（["error"]/"error"/123）原可抛未捕获 TypeError 逃出结算路径。已先验形状、OSError 一并收敛为 FiberError，回归五种畸形响应。
+- README路径：成立。公开仓平铺无 demo/ 子目录，README 写 cd demo 且测试数 41 过期。已改根目录运行口径、54 测试、生产化缺口 2/3 条同步新实现。
+- test跳过：实测无 skip 标记；但父目录 discover 静默 0 测试。已加元测试锁定无 skip 且用例数下限，README 给明确命令。
+- 全局锁120秒：成立。充值/退款确认轮询持全局锁最长 fiber_timeout_s。已改轮询锁外、入账/清零回锁内复核幂等与账本防双入账；退款 pending 期间该 key 冻结（call/topup 409 refund_pending）防双花，其余调用不冻结。回归：慢结算期间仪表盘 <1s、并发同幂等充值只入账一次、退款 Failed 清 pending 且余额保留。
+- 全量 54 测试全过（原45+新9），-W error::ResourceWarning 零警告。未到改无可改：ShowUp 链接未到、报名/托管/视频/截图未备。

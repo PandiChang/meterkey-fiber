@@ -156,6 +156,13 @@ class MeterKeyStore:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False); f.flush(); os.fsync(f.fileno())
         os.replace(tmp, self.state_file)
+        # fsync the directory so the rename itself survives a crash.
+        dir_fd = os.open(os.path.dirname(os.path.abspath(self.state_file)),
+                         os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
 
     def load_state(self) -> bool:
         if not self.state_file or not os.path.exists(self.state_file):
@@ -396,18 +403,42 @@ class MeterKeyStore:
                 buyer_node, seller_node = self.fiber
                 try:
                     pending = self._pending_refunds.get(key_id)
-                    if pending and pending["amount_shannon"] == amount:
-                        ph = pending["payment_hash"]  # reconcile, never re-send
+                    if pending:
+                        if pending["amount_shannon"] != amount:
+                            raise FiberError(
+                                "a refund intent for a different amount is "
+                                "already pending; refusing to send another")
+                        ph = pending.get("payment_hash")
+                        if not ph:
+                            # Intent was persisted before a previous send
+                            # whose outcome is unknown (response lost /
+                            # crash). Re-sending could double-refund:
+                            # fail safe, reconcile manually on the node.
+                            raise FiberError(
+                                "refund intent pending with unknown outcome; "
+                                "refusing to re-send (check seller node "
+                                "payments before clearing the intent)")
+                        # else: reconcile the SAME payment, never re-send
                     else:
                         buyer_pubkey = buyer_node.node_info().get("pubkey")
                         if not buyer_pubkey:
                             raise FiberError("buyer node_info returned no pubkey")
+                        # Persist intent BEFORE sending: if the keysend is
+                        # accepted but its response is lost, a retry sees
+                        # the intent and refuses to double-refund.
+                        self._pending_refunds[key_id] = {
+                            "payment_hash": None, "amount_shannon": amount,
+                            "state": "intent"}
+                        self._save_locked()
                         sent = seller_node.send_keysend(buyer_pubkey, amount)
                         ph = sent.get("payment_hash")
                         if not ph:
-                            raise FiberError("refund keysend returned no payment_hash")
+                            raise FiberError("refund keysend returned no "
+                                             "payment_hash; outcome unknown, "
+                                             "intent kept, will not re-send")
                         self._pending_refunds[key_id] = {
-                            "payment_hash": ph, "amount_shannon": amount}
+                            "payment_hash": ph, "amount_shannon": amount,
+                            "state": "sent"}
                         self._save_locked()
                     deadline = time.time() + self.fiber_timeout_s
                     status = _status_of(seller_node.get_payment(ph))
@@ -502,6 +533,13 @@ class MeterKeyStore:
                         # but its response is lost (timeout/crash), a retry
                         # must reconcile this invoice, never pay a second.
                         payment_hash = inv.get("payment_hash")
+                        if not payment_hash:
+                            # Without the hash there is nothing to
+                            # reconcile a lost response against; refuse
+                            # BEFORE any money moves.
+                            raise FiberError("new_invoice returned no "
+                                             "payment_hash; refusing to pay "
+                                             "an unreconcilable invoice")
                         self._pending_topups[pending_key] = {
                             "invoice": invoice_addr,
                             "payment_hash": payment_hash,
@@ -630,6 +668,27 @@ class MeterKeyStore:
                     replay = json.loads(json.dumps(prior["response"]))
                     replay["idempotent_replay"] = True
                     return replay
+                # Crash window: ledger append (atomic save) landed but the
+                # idempotency record save did not. The ledger entry carries
+                # the idempotency key, so replay from it — never re-charge.
+                for e in self.ledger:
+                    if (e.get("type") == "api_call"
+                            and e.get("key_id") == record["key_id"]
+                            and e.get("idempotency_key") == idempotency_key):
+                        if e.get("fingerprint") != fingerprint:
+                            raise ApiError(409, "idempotency_conflict",
+                                           "Idempotency-Key was already used with different parameters")
+                        return {"data": payload,
+                                "invoice": self.invoices.get(e["invoice_id"], {}),
+                                "billing": e["billing"],
+                                "charged_shannon": e["charged_shannon"],
+                                "charged_ckb": shannon_to_ckb(e["charged_shannon"]),
+                                "balance_shannon": record["balance_shannon"],
+                                "balance_ckb": shannon_to_ckb(record["balance_shannon"]),
+                                "free_remaining": record["free_remaining"],
+                                "low_balance": False,
+                                "ledger_seq": e["seq"],
+                                "idempotent_replay": True}
             now = time.time()
             times = self._call_times.setdefault(record["key_id"], deque())
             while times and times[0] <= now - 60:
@@ -679,6 +738,8 @@ class MeterKeyStore:
                 "amount_shannon": -charged, "charged_shannon": charged,
                 "balance_after_shannon": record["balance_shannon"],
                 "free_remaining_after": record["free_remaining"],
+                "idempotency_key": idempotency_key,
+                "fingerprint": fingerprint if idempotency_key else None,
                 "invoice_id": invoice_id})
             response = {
                 "data": payload, "invoice": invoice, "billing": kind,
@@ -1171,6 +1232,17 @@ def main():
         print("WARNING: only one of METERKEY_FIBER_BUYER_RPC / "
               "METERKEY_FIBER_SELLER_RPC set; staying in SIMULATED mode.")
     if buyer_rpc and seller_rpc:
+        # Fail closed: real settlement requires a seller token (refund /
+        # mint endpoints move real testnet funds) and a state file
+        # (pending intents must survive a crash, else double-pay).
+        if not seller_token:
+            raise SystemExit("refusing fiber_testnet settlement without "
+                             "METERKEY_SELLER_TOKEN")
+        if not args.state_file:
+            raise SystemExit("refusing fiber_testnet settlement without a "
+                             "state file (--state-file / "
+                             "METERKEY_STATE_FILE): pending intents must "
+                             "persist across crashes")
         from fiber_client import FiberNode
         fiber = (FiberNode(buyer_rpc), FiberNode(seller_rpc))
         print(f"Fiber testnet settlement ON: buyer={buyer_rpc} seller={seller_rpc}")

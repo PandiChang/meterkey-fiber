@@ -89,6 +89,33 @@ class FiberTopupTest(unittest.TestCase):
             pay_invoice_and_confirm(buyer, FakeSeller(), "fibt1x",
                                     timeout_s=0.05, poll_s=0.01)
 
+    def test_pending_persisted_before_send_retry_never_repays(self):
+        class FlakyBuyer(FakeBuyer):
+            def send_payment_invoice(self, invoice):
+                self.paid.append(invoice)
+                raise FiberError("response lost; outcome unknown")
+        buyer = FlakyBuyer()
+        store, issued = fiber_store(buyer=buyer)
+        with self.assertRaises(ApiError):
+            store.topup(issued["key_id"], "0.05", "t-flaky")
+        # Pending (with invoice payment_hash) survived the lost response.
+        self.assertIn((issued["key_id"], "t-flaky"), store._pending_topups)
+        r = store.topup(issued["key_id"], "0.05", "t-flaky")
+        self.assertEqual(len(buyer.paid), 1)  # reconciled, never re-paid
+        self.assertEqual(r["balance_shannon"], 5_000_000)
+
+    def test_crash_window_retry_never_double_credits(self):
+        store, issued = fiber_store()
+        store.topup(issued["key_id"], "0.05", "t-crash")
+        # Simulate dying after ledger append, before idempotency persist:
+        store._topup_idempotency.clear()
+        store._pending_topups[(issued["key_id"], "t-crash")] = {
+            "invoice": "fibt1fakeinvoice", "payment_hash": "0xabc",
+            "amount_shannon": 5_000_000}
+        r = store.topup(issued["key_id"], "0.05", "t-crash")
+        self.assertTrue(r["idempotent_replay"])
+        self.assertEqual(r["balance_shannon"], 5_000_000)
+
     def test_rpc_url_must_be_loopback(self):
         with self.assertRaises(FiberError):
             FiberNode("https://example.com:8227")

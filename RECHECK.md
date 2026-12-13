@@ -174,3 +174,11 @@
 - test跳过：实测无 skip 标记；但父目录 discover 静默 0 测试。已加元测试锁定无 skip 且用例数下限，README 给明确命令。
 - 全局锁120秒：成立。充值/退款确认轮询持全局锁最长 fiber_timeout_s。已改轮询锁外、入账/清零回锁内复核幂等与账本防双入账；退款 pending 期间该 key 冻结（call/topup 409 refund_pending）防双花，其余调用不冻结。回归：慢结算期间仪表盘 <1s、并发同幂等充值只入账一次、退款 Failed 清 pending 且余额保留。
 - 全量 54 测试全过（原45+新9），-W error::ResourceWarning 零警告。未到改无可改：ShowUp 链接未到、报名/托管/视频/截图未备。
+
+## 第35轮 · 互检 P1 残留逐条修复（2026-12-14 05:02 迎娣逐条）
+迎娣 #336 05:02 给四处定位，逐条对代码实测：
+- verify1185（meterkey.py /api/verify 路由）：成立。原无鉴权且每次全量 O(n) 重哈希，任何人可反复触发。已改与 dashboard/ledger 同口径卖家令牌门（配令牌时无令牌 401；无令牌回环 demo 模式开放）。回归：无令牌 401、带令牌 200。
+- test207（test_fiber_settlement.py:206-207）：成立。unittest.main() 在 RegressionTest 等类定义之前，直接 python3 运行该文件会漏跑其后用例。已移至文件尾；回归锁定 main 在最后一个 class 之后；直接运行 37 测试全跑。
+- RPC578（meterkey.py topup 结算创建段）：成立。确认轮询已在锁外，但 new_invoice/send_payment 两次 RPC（各 15s 超时）仍持全局锁，慢节点冻结全站；退款 node_info/keysend 同类。已改 _settlement_lock 串行创建、RPC 在全局锁外、pending 仍发送前落盘、并发同幂等锁内复核防双付；退款发送前复核余额防竞态。回归：慢 new_invoice 期间 dashboard <1s。
+- 金额166（meterkey.py load_state 167 起）：成立（持久化层）。账本 amount_shannon 缺失原按 e.get(...,0) 对账掩盖；pending 金额缺失重试会 KeyError。已改加载校验：账本条目 amount_shannon/seq、key balance_shannon、pending amount_shannon 必须为整数（pending >0），缺失/类型错拒绝启动；对账改直取 amount_shannon。入口层金额缺失此前实测全 400 不变。回归：删 amount_shannon 后 load_state 拒绝。
+- 全量 58 测试全过（原54+新4），-W error::ResourceWarning 零警告；README 测试数同步 58。未到改无可改：ShowUp 材料未入仓（仓内仍仅 README）、报名/托管/视频/截图未备。

@@ -116,6 +116,11 @@ class MeterKeyStore:
     def __init__(self, fiber_settlement=None, seller_token=None,
                  state_file=None, rate_limit_per_min=600, fiber_timeout_s=120.0):
         self.lock = threading.RLock()
+        # Serializes Fiber RPC creation (new_invoice/send/keysend) WITHOUT
+        # holding the store lock: a slow node (15s RPC timeout) must not
+        # freeze dashboard/calls. Concurrent same-key settlements queue
+        # here, then re-check pending state under the store lock.
+        self._settlement_lock = threading.Lock()
         self.products: dict[str, dict] = {}
         self.keys: dict[str, dict] = {}          # key_id -> record (hash only)
         self._key_hash_index: dict[str, str] = {}  # sha256(raw) -> key_id
@@ -184,6 +189,31 @@ class MeterKeyStore:
             self._topup_idempotency = {tuple(k.split("\n", 1)): v for k, v in state.get("topup_idempotency", {}).items()}
             self._pending_topups = {tuple(k.split("\n", 1)): v for k, v in state.get("pending_topups", {}).items()}
             self._pending_refunds = state.get("pending_refunds", {})
+            # Amount fields must be present integers: a missing/typed
+            # amount_shannon must refuse startup, never reconcile as 0
+            # (e.get(..., 0) below would silently mask a dropped amount).
+            def _is_int(v):
+                return isinstance(v, int) and not isinstance(v, bool)
+            if not isinstance(self.ledger, list) or any(
+                    not isinstance(e, dict) or not _is_int(e.get("amount_shannon"))
+                    or not _is_int(e.get("seq")) for e in self.ledger):
+                raise RuntimeError("persisted ledger entry missing integer "
+                                   "amount_shannon/seq; refusing to start")
+            if not isinstance(self.keys, dict) or any(
+                    not isinstance(r, dict)
+                    or not _is_int(r.get("balance_shannon"))
+                    or r["balance_shannon"] < 0
+                    for r in self.keys.values()):
+                raise RuntimeError("persisted key missing integer "
+                                   "balance_shannon; refusing to start")
+            for pend in (list(self._pending_topups.values())
+                         + list(self._pending_refunds.values())):
+                if not isinstance(pend, dict) \
+                        or not _is_int(pend.get("amount_shannon")) \
+                        or pend["amount_shannon"] <= 0:
+                    raise RuntimeError("persisted pending settlement missing "
+                                       "positive integer amount_shannon; "
+                                       "refusing to start")
             check = self.verify_chain()
             if not check["valid"]:
                 raise RuntimeError(f"persisted ledger chain broken at seq {check.get('broken_at_seq')}")
@@ -196,7 +226,7 @@ class MeterKeyStore:
             if seqs != list(range(1, len(seqs) + 1)) or self._seq != len(seqs):
                 raise RuntimeError("persisted ledger seq not contiguous; refusing to start")
             for kid, rec in self.keys.items():
-                expect = sum(e.get("amount_shannon", 0) for e in self.ledger
+                expect = sum(e["amount_shannon"] for e in self.ledger
                              if e.get("key_id") == kid)
                 if rec["balance_shannon"] != expect:
                     raise RuntimeError(f"key {kid} balance does not reconcile with ledger")
@@ -431,46 +461,69 @@ class MeterKeyStore:
                         "refunded_ckb": shannon_to_ckb(amount),
                         "balance_shannon": 0, "payment_hash": None,
                         "settlement": "simulated", "ledger_seq": entry["seq"]}
-            from fiber_client import FiberError
             buyer_node, seller_node = self.fiber
-            try:
-                pending = self._pending_refunds.get(key_id)
-                if pending:
-                    if pending["amount_shannon"] != amount:
-                        raise FiberError(
-                            "a refund intent for a different amount is "
-                            "already pending; refusing to send another")
-                    ph = pending.get("payment_hash")
-                    if not ph:
-                        # Intent persisted before a previous send whose
-                        # outcome is unknown: re-sending could
-                        # double-refund. Fail safe, reconcile manually.
-                        raise FiberError(
-                            "refund intent pending with unknown outcome; "
-                            "refusing to re-send (check seller node "
-                            "payments before clearing the intent)")
-                    # else: reconcile the SAME payment, never re-send
-                else:
-                    buyer_pubkey = buyer_node.node_info().get("pubkey")
-                    if not buyer_pubkey:
-                        raise FiberError("buyer node_info returned no pubkey")
-                    # Persist intent BEFORE sending (see above).
-                    self._pending_refunds[key_id] = {
-                        "payment_hash": None, "amount_shannon": amount,
-                        "state": "intent"}
-                    self._save_locked()
-                    sent = seller_node.send_keysend(buyer_pubkey, amount)
-                    ph = sent.get("payment_hash")
-                    if not ph:
-                        raise FiberError("refund keysend returned no "
-                                         "payment_hash; outcome unknown, "
-                                         "intent kept, will not re-send")
-                    self._pending_refunds[key_id] = {
-                        "payment_hash": ph, "amount_shannon": amount,
-                        "state": "sent"}
-                    self._save_locked()
-            except FiberError as e:
-                raise ApiError(502, "fiber_refund_failed", str(e))
+            pending = self._pending_refunds.get(key_id)
+            ph = pending.get("payment_hash") if pending else None
+            if pending and pending["amount_shannon"] != amount:
+                raise ApiError(502, "fiber_refund_failed",
+                               "a refund intent for a different amount is "
+                               "already pending; refusing to send another")
+            if pending and not ph:
+                # Intent persisted before a previous send whose outcome
+                # is unknown: re-sending could double-refund.
+                raise ApiError(502, "fiber_refund_failed",
+                               "refund intent pending with unknown outcome; "
+                               "refusing to re-send (check seller node "
+                               "payments before clearing the intent)")
+        if ph is None:
+            # node_info + keysend RPCs outside the store lock (same
+            # settlement-lock discipline as top-up creation).
+            from fiber_client import FiberError
+            with self._settlement_lock:
+                with self.lock:
+                    pending = self._pending_refunds.get(key_id)
+                    if pending:
+                        ph = pending.get("payment_hash")
+                        if pending["amount_shannon"] != amount or not ph:
+                            raise ApiError(
+                                502, "fiber_refund_failed",
+                                "refund intent pending; refusing to re-send")
+                    elif self.keys[key_id]["balance_shannon"] != amount:
+                        raise ApiError(
+                            409, "refund_amount_changed",
+                            "balance changed before refund send; retry")
+                if ph is None:
+                    try:
+                        buyer_pubkey = buyer_node.node_info().get("pubkey")
+                        if not buyer_pubkey:
+                            raise FiberError(
+                                "buyer node_info returned no pubkey")
+                        with self.lock:
+                            if self.keys[key_id]["balance_shannon"] != amount:
+                                raise ApiError(
+                                    409, "refund_amount_changed",
+                                    "balance changed before refund send; "
+                                    "retry")
+                            # Persist intent BEFORE sending; key frozen
+                            # from here via _pending_refunds checks.
+                            self._pending_refunds[key_id] = {
+                                "payment_hash": None,
+                                "amount_shannon": amount, "state": "intent"}
+                            self._save_locked()
+                        sent = seller_node.send_keysend(buyer_pubkey, amount)
+                        ph = sent.get("payment_hash")
+                        if not ph:
+                            raise FiberError(
+                                "refund keysend returned no payment_hash; "
+                                "outcome unknown, intent kept, will not "
+                                "re-send")
+                        with self.lock:
+                            self._pending_refunds[key_id] = {
+                                "payment_hash": ph,
+                                "amount_shannon": amount, "state": "sent"}
+                            self._save_locked()
+                    except FiberError as e:
+                        raise ApiError(502, "fiber_refund_failed", str(e))
         # Poll outside the lock (bounded by fiber_timeout_s).
         from fiber_client import FiberError, _status_of
         try:
@@ -566,48 +619,72 @@ class MeterKeyStore:
                                "fiber_testnet top-up requires an "
                                "Idempotency-Key header so uncertain "
                                "settlements can be reconciled safely")
-            from fiber_client import FiberError
             buyer_node, seller_node = self.fiber
             pending_key = (key_id, idempotency_key)
-            try:
-                pending = self._pending_topups.get(pending_key)
-                if pending is not None:
-                    if pending["amount_shannon"] != amount:
-                        raise ApiError(409, "idempotency_conflict",
-                                       "pending settlement for this "
-                                       "Idempotency-Key has a different amount")
-                    invoice_addr = pending["invoice"]
-                    payment_hash = pending.get("payment_hash")
-                else:
-                    inv = seller_node.new_invoice(
-                        amount, f"MeterKey topup {key_id}")
-                    invoice_addr = inv.get("invoice_address") or inv.get("invoice")
-                    payment_hash = inv.get("payment_hash")
-                    if not payment_hash:
-                        raise FiberError("new_invoice returned no "
-                                         "payment_hash; refusing to pay "
-                                         "an unreconcilable invoice")
-                    self._pending_topups[pending_key] = {
-                        "invoice": invoice_addr,
-                        "payment_hash": payment_hash,
-                        "amount_shannon": amount}
-                    self._save_locked()
-                    sent = buyer_node.send_payment_invoice(invoice_addr)
-                    sent_hash = sent.get("payment_hash")
-                    if not sent_hash:
-                        raise FiberError("send_payment returned no "
-                                         "payment_hash; outcome unknown")
-                    if sent_hash != payment_hash:
-                        raise FiberError("send_payment payment_hash "
-                                         "mismatch; outcome unknown")
-                    self._pending_topups[pending_key]["payment_hash"] = sent_hash
-                    self._save_locked()
-                if not payment_hash:
-                    raise FiberError("pending settlement has no "
-                                     "payment_hash; outcome unknown, "
-                                     "refusing to re-pay")
-            except FiberError as e:
-                raise ApiError(502, "fiber_settlement_failed", str(e))
+            pending = self._pending_topups.get(pending_key)
+            if pending is not None:
+                if pending["amount_shannon"] != amount:
+                    raise ApiError(409, "idempotency_conflict",
+                                   "pending settlement for this "
+                                   "Idempotency-Key has a different amount")
+                invoice_addr = pending["invoice"]
+                payment_hash = pending.get("payment_hash")
+            else:
+                invoice_addr = payment_hash = None
+        if payment_hash is None and invoice_addr is None:
+            # Create invoice + send WITHOUT the store lock (RPC timeout
+            # is 15s each; holding the global lock froze every call).
+            # _settlement_lock serializes creators; pending is re-checked
+            # under the store lock after acquiring it, and persisted
+            # BEFORE send_payment, so a concurrent retry reconciles the
+            # same payment_hash instead of paying twice.
+            from fiber_client import FiberError
+            with self._settlement_lock:
+                with self.lock:
+                    pending = self._pending_topups.get(pending_key)
+                    if pending is not None:
+                        if pending["amount_shannon"] != amount:
+                            raise ApiError(
+                                409, "idempotency_conflict",
+                                "pending settlement for this "
+                                "Idempotency-Key has a different amount")
+                        invoice_addr = pending["invoice"]
+                        payment_hash = pending.get("payment_hash")
+                if invoice_addr is None:
+                    try:
+                        inv = seller_node.new_invoice(
+                            amount, f"MeterKey topup {key_id}")
+                        invoice_addr = (inv.get("invoice_address")
+                                        or inv.get("invoice"))
+                        payment_hash = inv.get("payment_hash")
+                        if not payment_hash:
+                            raise FiberError(
+                                "new_invoice returned no payment_hash; "
+                                "refusing to pay an unreconcilable invoice")
+                        with self.lock:
+                            self._pending_topups[pending_key] = {
+                                "invoice": invoice_addr,
+                                "payment_hash": payment_hash,
+                                "amount_shannon": amount}
+                            self._save_locked()
+                        sent = buyer_node.send_payment_invoice(invoice_addr)
+                        sent_hash = sent.get("payment_hash")
+                        if not sent_hash:
+                            raise FiberError("send_payment returned no "
+                                             "payment_hash; outcome unknown")
+                        if sent_hash != payment_hash:
+                            raise FiberError("send_payment payment_hash "
+                                             "mismatch; outcome unknown")
+                        with self.lock:
+                            self._pending_topups[pending_key][
+                                "payment_hash"] = sent_hash
+                            self._save_locked()
+                    except FiberError as e:
+                        raise ApiError(502, "fiber_settlement_failed", str(e))
+        if not payment_hash:
+            raise ApiError(502, "fiber_settlement_failed",
+                           "pending settlement has no payment_hash; "
+                           "outcome unknown, refusing to re-pay")
         # Confirm outside the lock.
         from fiber_client import FiberError, confirm_payment
         try:
@@ -1183,6 +1260,11 @@ def make_handler(store: MeterKeyStore, allowed_hosts=None):
                     offset = self._int_query(query, "offset", 0)
                     self._json(200, store.ledger_page(limit, offset))
                 elif path == "/api/verify":
+                    # Full O(n) re-hash: seller-gated like dashboard/ledger
+                    # so an unauthenticated caller cannot force repeated
+                    # full-chain verification (open only in tokenless
+                    # loopback demo mode, same as other seller routes).
+                    store.check_seller(self.headers.get("X-Seller-Token"))
                     self._json(200, {"chain": store.verify_chain()})
                 elif path.startswith("/api/call/"):
                     params = {k: v[0] for k, v in query.items()}

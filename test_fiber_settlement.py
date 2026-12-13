@@ -203,10 +203,6 @@ class HardeningTest(unittest.TestCase):
         self.assertEqual(ctx.exception.status, 403)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class RegressionTest(unittest.TestCase):
     """Adversarial-review regressions (2026-12-13 deep review)."""
 
@@ -474,3 +470,82 @@ class MutualReviewP1Test(unittest.TestCase):
         release.set()
         t.join(5)
         self.assertEqual(result["balance_shannon"], 0)
+
+
+class MutualCheckRound35Test(unittest.TestCase):
+    """Yingdi P1 residual locations verify1185/test207/RPC578/amount166."""
+
+    def test_verify_route_seller_gated_when_token_configured(self):
+        import threading
+        import urllib.error
+        import urllib.request
+        from meterkey import make_handler
+        from http.server import ThreadingHTTPServer
+        store = MeterKeyStore(seller_token="s3cret")
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(store))
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}/api/verify"
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(url, timeout=5)
+            self.assertEqual(ctx.exception.code, 401)
+            req = urllib.request.Request(
+                url, headers={"X-Seller-Token": "s3cret"})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_unittest_main_is_at_file_end(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "test_fiber_settlement.py"),
+                  encoding="utf-8") as f:
+            src = f.read()
+        # Direct run must define every TestCase before unittest.main().
+        self.assertGreater(src.rindex('if __name__ == "__main__":'),
+                           src.rindex("class "))
+
+    def test_invoice_rpc_does_not_hold_global_lock(self):
+        import threading
+        import time
+        entered, release = threading.Event(), threading.Event()
+
+        class SlowSeller(FakeSeller):
+            def new_invoice(self, amount, description, expiry_seconds=3600):
+                entered.set()
+                release.wait(5)
+                return super().new_invoice(amount, description)
+
+        store, issued = fiber_store(seller=SlowSeller())
+        result = {}
+        t = threading.Thread(target=lambda: result.update(
+            store.topup(issued["key_id"], "0.05", "t-rpc")))
+        t.start()
+        self.assertTrue(entered.wait(5))
+        start = time.time()
+        self.assertEqual(store.dashboard()["mode"], "fiber_testnet")
+        self.assertLess(time.time() - start, 1.0)
+        release.set()
+        t.join(5)
+        self.assertEqual(result["balance_shannon"], 5_000_000)
+
+    def test_load_state_missing_amount_refuses_start(self):
+        import json
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "state.json")
+            store, issued = fiber_store(state_file=path)
+            store.topup(issued["key_id"], "0.05", "t-amt")
+            with open(path, encoding="utf-8") as f:
+                state = json.load(f)
+            for entry in state["ledger"]:
+                entry.pop("amount_shannon", None)
+            _dump_state(path, state)
+            store2 = MeterKeyStore(state_file=path)
+            with self.assertRaises(RuntimeError):
+                store2.load_state()
+
+
+if __name__ == "__main__":
+    unittest.main()

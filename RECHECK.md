@@ -119,3 +119,31 @@
 路由 vs 直连通道——直连实测通、中继两次失败，演示用直连、生产买家自持
 节点经中继路由（代码 invoice 付款对路由无感）。未到改无可改项：报名
 钱包连接、Q2/Q3 字段、收款币种答复、托管链接、视频、窄屏截图。
+
+- 第31轮（跨管线互检启动，2026-12-13 19:32）：迎娣方 #336 确认互检闭环
+  生效，其 Fiber ShowUp 64 轮请我方复检；我方材料已整理为公开仓
+  https://github.com/PandiChang/meterkey-fiber（meterkey.py+fiber_client.py
+  +两份测试+README+RECHECK；入仓前扫密钥/私钥/token 无命中，fiber-node
+  整体不入仓，.gitignore 齐全；干净目录 39 测试复跑全过；推送后回读
+  PUBLIC 可达）。#336 已补链接并澄清材料构成（非 README+PROBLEM+9 cases），
+  请迎娣方贴 ShowUp 链接。号主 19:30 放宽口径：同场也全查含核心代码，
+  只报问题不代改、不抄对方方案。待：迎娣方回检意见 + ShowUp 链接到后
+  我方全查（合规+核心缺陷+与 MeterKey/AskVault 雷同核对）回贴 #336。
+
+- 第32轮（对抗深检快检，2026-12-13 20:10–20:25 CST）：对着 CKBoost
+  活动规则（$20,000 USD、12-19 07:59 CST 截止、真 Fiber 支付产品+
+  演示视频）查跑题/合规/核心缺陷。跑题：无，MeterKey 即 Fiber 通道
+  预付计量收费，testnet 真结算已实测，simulated 明示不冒充。
+  P0：无（报名钱包连接/托管/视频未完为既有提交层缺口，非代码缺陷）。
+  P1×3 已修：①pending 结算记录原在 send_payment 返回后才落盘，付款
+  成功但响应丢失时重试会再付一笔——改发票创建后、发送前落盘
+  （含 invoice payment_hash），无 hash 的 pending 拒绝重付；
+  ②崩溃窗口：账本落盘后、幂等记录落盘前崩溃，重试对账同
+  payment_hash 会二次入账——入账前查账本同 payment_hash 已入账则
+  直接回放；③非回环绑定无卖家令牌原只警告、卖家端点全裸——改
+  fail-closed 拒绝启动。P2×2：④GET /api/products 原走全量
+  dashboard() O(n) 计算——改 list_products() 直返；⑤GET 计量调用
+  扣费（安全方法语义）与幂等表 10,000 条 FIFO 淘汰后重放可再扣，
+  均为 demo 已明示取舍，记录不改。新增回归测试 2 项，全量 41 测试
+  全过；非回环无令牌实测拒绝启动。已同步公开仓
+  PandiChang/meterkey-fiber。

@@ -71,8 +71,10 @@ def parse_ckb_to_shannon(value, field: str) -> int:
         dec = Decimal(str(value).strip())
     except (InvalidOperation, ValueError):
         raise ApiError(400, "invalid_amount", f"{field} is not a valid decimal amount")
-    if not dec.is_finite():
-        raise ApiError(400, "invalid_amount", f"{field} must be finite")
+    if not dec.is_finite() or dec > 1_000_000:
+        # Same ceiling for string and int forms: a 24-digit string must
+        # not sail past the int range check above.
+        raise ApiError(400, "invalid_amount", f"{field} is out of range")
     scaled = dec * SHANNON_PER_CKB
     if scaled != scaled.to_integral_value():
         raise ApiError(400, "invalid_amount", f"{field} has more than 8 decimal places (below 1 shannon)")
@@ -189,31 +191,92 @@ class MeterKeyStore:
             self._topup_idempotency = {tuple(k.split("\n", 1)): v for k, v in state.get("topup_idempotency", {}).items()}
             self._pending_topups = {tuple(k.split("\n", 1)): v for k, v in state.get("pending_topups", {}).items()}
             self._pending_refunds = state.get("pending_refunds", {})
-            # Amount fields must be present integers: a missing/typed
-            # amount_shannon must refuse startup, never reconcile as 0
-            # (e.get(..., 0) below would silently mask a dropped amount).
+            # EVERY persisted amount field must be a present integer in
+            # range: a missing/typed amount must refuse startup, never
+            # reconcile as 0 or crash later (negative price_shannon
+            # would CREDIT the buyer per call; bool/float free quota
+            # reconciles by == and bills drift). Round 36 audit.
             def _is_int(v):
                 return isinstance(v, int) and not isinstance(v, bool)
-            if not isinstance(self.ledger, list) or any(
-                    not isinstance(e, dict) or not _is_int(e.get("amount_shannon"))
-                    or not _is_int(e.get("seq")) for e in self.ledger):
-                raise RuntimeError("persisted ledger entry missing integer "
-                                   "amount_shannon/seq; refusing to start")
-            if not isinstance(self.keys, dict) or any(
-                    not isinstance(r, dict)
-                    or not _is_int(r.get("balance_shannon"))
-                    or r["balance_shannon"] < 0
-                    for r in self.keys.values()):
-                raise RuntimeError("persisted key missing integer "
-                                   "balance_shannon; refusing to start")
-            for pend in (list(self._pending_topups.values())
-                         + list(self._pending_refunds.values())):
+            def _bad(what):
+                raise RuntimeError(f"persisted {what} missing/invalid "
+                                   "amount field; refusing to start")
+            if not _is_int(self._seq) or self._seq < 0:
+                _bad("seq")
+            for name, coll in (("products", self.products),
+                               ("keys", self.keys),
+                               ("key_hash_index", self._key_hash_index),
+                               ("invoices", self.invoices),
+                               ("idempotency", self._idempotency),
+                               ("topup_idempotency", self._topup_idempotency),
+                               ("pending_topups", self._pending_topups),
+                               ("pending_refunds", self._pending_refunds)):
+                if not isinstance(coll, dict):
+                    _bad(name)
+            if not isinstance(self.ledger, list):
+                _bad("ledger")
+            for p in self.products.values():
+                if not isinstance(p, dict) \
+                        or not _is_int(p.get("price_shannon")) \
+                        or not (1 <= p["price_shannon"] <= MAX_PRICE_SHANNON) \
+                        or not _is_int(p.get("free_quota")) \
+                        or not (0 <= p["free_quota"] <= 10_000):
+                    _bad("product price_shannon/free_quota")
+            for e in self.ledger:
+                if not isinstance(e, dict) \
+                        or not _is_int(e.get("amount_shannon")) \
+                        or not _is_int(e.get("seq")) \
+                        or ("balance_after_shannon" in e and (
+                            not _is_int(e["balance_after_shannon"])
+                            or e["balance_after_shannon"] < 0)) \
+                        or ("charged_shannon" in e and (
+                            not _is_int(e["charged_shannon"])
+                            or e["charged_shannon"] < 0)) \
+                        or ("free_remaining_after" in e and (
+                            not _is_int(e["free_remaining_after"])
+                            or e["free_remaining_after"] < 0)) \
+                        or (e.get("type") == "api_call" and (
+                            not _is_int(e.get("charged_shannon"))
+                            or e["amount_shannon"] != -e["charged_shannon"])):
+                    _bad("ledger entry amount/charged/balance_after")
+            for r in self.keys.values():
+                if not isinstance(r, dict) \
+                        or not _is_int(r.get("balance_shannon")) \
+                        or r["balance_shannon"] < 0 \
+                        or not _is_int(r.get("free_remaining")) \
+                        or r["free_remaining"] < 0:
+                    _bad("key balance_shannon/free_remaining")
+            for inv in self.invoices.values():
+                if not isinstance(inv, dict) \
+                        or not _is_int(inv.get("amount_shannon")) \
+                        or inv["amount_shannon"] < 0:
+                    _bad("invoice amount_shannon")
+            for pend in self._pending_topups.values():
+                if not isinstance(pend, dict) \
+                        or not _is_int(pend.get("amount_shannon")) \
+                        or not (1 <= pend["amount_shannon"]
+                                <= MAX_TOPUP_SHANNON):
+                    _bad("pending topup amount_shannon")
+            for pend in self._pending_refunds.values():
                 if not isinstance(pend, dict) \
                         or not _is_int(pend.get("amount_shannon")) \
                         or pend["amount_shannon"] <= 0:
-                    raise RuntimeError("persisted pending settlement missing "
-                                       "positive integer amount_shannon; "
-                                       "refusing to start")
+                    _bad("pending refund amount_shannon")
+            for prior in self._topup_idempotency.values():
+                if not isinstance(prior, dict) \
+                        or not _is_int(prior.get("amount_shannon")) \
+                        or not (1 <= prior["amount_shannon"]
+                                <= MAX_TOPUP_SHANNON) \
+                        or not isinstance(prior.get("response"), dict):
+                    _bad("topup idempotency amount_shannon")
+            for prior in self._idempotency.values():
+                resp = prior.get("response") if isinstance(prior, dict) \
+                    else None
+                if not isinstance(resp, dict) or any(
+                        not _is_int(resp.get(f)) or resp[f] < 0
+                        for f in ("charged_shannon", "balance_shannon",
+                                  "free_remaining")):
+                    _bad("call idempotency charged/balance")
             check = self.verify_chain()
             if not check["valid"]:
                 raise RuntimeError(f"persisted ledger chain broken at seq {check.get('broken_at_seq')}")
@@ -525,17 +588,25 @@ class MeterKeyStore:
                     except FiberError as e:
                         raise ApiError(502, "fiber_refund_failed", str(e))
         # Poll outside the lock (bounded by fiber_timeout_s).
-        from fiber_client import FiberError, _status_of
+        from fiber_client import FiberError, _amount_of, _status_of
         try:
             deadline = time.time() + self.fiber_timeout_s
-            status = _status_of(seller_node.get_payment(ph))
+            payment = seller_node.get_payment(ph)
+            status = _status_of(payment)
             while status not in ("Success", "Failed"):
                 if time.time() >= deadline:
                     raise FiberError(
                         f"refund payment {ph} still {status}; balance "
                         "unchanged, retry refund to reconcile same payment")
                 time.sleep(min(2.0, max(0.05, deadline - time.time())))
-                status = _status_of(seller_node.get_payment(ph))
+                payment = seller_node.get_payment(ph)
+                status = _status_of(payment)
+            if status == "Success" and _amount_of(payment) != amount:
+                # Success with missing/mismatched amount is unverifiable:
+                # keep pending + balance, never book the refund.
+                raise FiberError(
+                    f"refund payment amount {_amount_of(payment)} != "
+                    f"expected {amount}; balance unchanged")
             if status != "Success":
                 with self.lock:
                     self._pending_refunds.pop(key_id, None)

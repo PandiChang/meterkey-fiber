@@ -19,27 +19,36 @@ class FakeSeller:
     def __init__(self, invoice_status="Paid"):
         self.invoice_status = invoice_status
         self.created = []
+        self.invoice_amount = None
+        self.keysend_amount = None
 
     def new_invoice(self, amount, description, expiry_seconds=3600):
         self.created.append((amount, description))
+        self.invoice_amount = amount
         return {"invoice_address": "fibt1fakeinvoice", "payment_hash": "0xabc"}
 
     def get_invoice(self, payment_hash):
-        return {"status": self.invoice_status}
+        # Real fnn reports the amount (hex shannon); confirmation now
+        # requires it to match exactly.
+        return {"status": self.invoice_status,
+                "amount": hex(self.invoice_amount or 0)}
 
     def node_info(self):
         return {"pubkey": "02seller"}
 
     def send_keysend(self, pubkey, amount):
+        self.keysend_amount = amount
         return {"payment_hash": "0xrefund", "status": "Success"}
 
     def get_payment(self, payment_hash):
-        return {"status": "Success"}
+        return {"status": "Success",
+                "amount": hex(self.keysend_amount or 0)}
 
 
 class FakeBuyer:
-    def __init__(self, status="Success"):
+    def __init__(self, status="Success", amount=5_000_000):
         self.status = status
+        self.amount = amount
         self.paid = []
 
     def send_payment_invoice(self, invoice):
@@ -47,7 +56,7 @@ class FakeBuyer:
         return {"payment_hash": "0xabc", "status": self.status}
 
     def get_payment(self, payment_hash):
-        return {"status": self.status}
+        return {"status": self.status, "amount": hex(self.amount)}
 
     def node_info(self):
         return {"pubkey": "02buyer"}
@@ -426,7 +435,7 @@ class MutualReviewP1Test(unittest.TestCase):
             def get_payment(self, payment_hash):
                 entered.set()
                 release.wait(5)
-                return {"status": "Success"}
+                return {"status": "Success", "amount": hex(self.amount)}
 
         store, issued = fiber_store(buyer=SlowBuyer(), fiber_timeout_s=10)
         result = {}
@@ -451,7 +460,8 @@ class MutualReviewP1Test(unittest.TestCase):
             def get_payment(self, payment_hash):
                 entered.set()
                 release.wait(5)
-                return {"status": "Success"}
+                return {"status": "Success",
+                        "amount": hex(self.keysend_amount or 0)}
 
         store, issued = fiber_store(seller=SlowSeller(), fiber_timeout_s=10)
         store.topup(issued["key_id"], "0.05", "t-rf")
@@ -545,6 +555,123 @@ class MutualCheckRound35Test(unittest.TestCase):
             store2 = MeterKeyStore(state_file=path)
             with self.assertRaises(RuntimeError):
                 store2.load_state()
+
+
+class MutualCheckRound36AmountTest(unittest.TestCase):
+    """Yingdi 05:14: amount166 residual — full amount-surface audit."""
+
+    def _state_with_call(self, d):
+        import json
+        path = os.path.join(d, "state.json")
+        store = MeterKeyStore(state_file=path)
+        product = store.create_product("API", "0.01", 1, ["weather"])
+        issued = store.issue_key(product["product_id"], "buyer-a")
+        store.topup(issued["key_id"], "1", "top-1")
+        store.call_api(issued["meter_key"], "weather", {}, "c-1")
+        store.call_api(issued["meter_key"], "weather", {}, "c-2")
+        with open(path, encoding="utf-8") as f:
+            return path, json.load(f)
+
+    def test_load_state_rejects_every_bad_persisted_amount(self):
+        import copy
+        mutations = [
+            ("price missing", lambda s: s["products"][
+                next(iter(s["products"]))].pop("price_shannon")),
+            ("price negative", lambda s: s["products"][
+                next(iter(s["products"]))].update(price_shannon=-5)),
+            ("price bool", lambda s: s["products"][
+                next(iter(s["products"]))].update(price_shannon=True)),
+            ("price float", lambda s: s["products"][
+                next(iter(s["products"]))].update(price_shannon=1.5)),
+            ("price string", lambda s: s["products"][
+                next(iter(s["products"]))].update(price_shannon="100")),
+            ("price zero", lambda s: s["products"][
+                next(iter(s["products"]))].update(price_shannon=0)),
+            ("free_quota string", lambda s: s["products"][
+                next(iter(s["products"]))].update(free_quota="1")),
+            ("free_remaining missing", lambda s: s["keys"][
+                next(iter(s["keys"]))].pop("free_remaining")),
+            ("invoice amount missing", lambda s: s["invoices"][
+                next(iter(s["invoices"]))].pop("amount_shannon")),
+            ("invoice amount negative", lambda s: s["invoices"][
+                next(iter(s["invoices"]))].update(amount_shannon=-5)),
+            ("topup idem amount missing", lambda s: s[
+                "topup_idempotency"][next(iter(
+                    s["topup_idempotency"]))].pop("amount_shannon")),
+            ("call idem charged missing", lambda s: s["idempotency"][
+                next(iter(s["idempotency"]))]["response"].pop(
+                    "charged_shannon")),
+            ("seq float", lambda s: s.update(seq=float(s["seq"]))),
+            ("products not dict", lambda s: s.update(products=[])),
+            ("invoices not dict", lambda s: s.update(invoices=[])),
+            ("pending topup over cap", lambda s: s.update(
+                pending_topups={"k\nt": {"amount_shannon": 10 ** 30}})),
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            path, base = self._state_with_call(d)
+            MeterKeyStore(state_file=path).load_state()  # baseline ok
+            for name, mut in mutations:
+                state = copy.deepcopy(base)
+                mut(state)
+                _dump_state(path, state)
+                with self.assertRaises(RuntimeError, msg=name):
+                    MeterKeyStore(state_file=path).load_state()
+
+    def test_confirm_requires_exact_amount_present(self):
+        from fiber_client import confirm_payment
+        class Node:
+            def __init__(self, pay=None, inv=None):
+                self.pay, self.inv = pay, inv
+            def get_payment(self, h):
+                return self.pay
+            def get_invoice(self, h):
+                return self.inv
+        bad = [
+            ({"status": "Success"}, {"status": "Paid", "amount": 100}),
+            ({"status": "Success", "amount": 100.0},
+             {"status": "Paid", "amount": 100}),
+            ({"status": "Success", "amount": "zz"},
+             {"status": "Paid", "amount": 100}),
+            ({"status": "Success", "amount": "1_00"},
+             {"status": "Paid", "amount": 100}),
+            ({"status": "Success", "amount": -100},
+             {"status": "Paid", "amount": 100}),
+            ({"status": "Success", "amount": 100}, {"status": "Paid"}),
+            ({"status": "Success", "amount": "0x64"},
+             {"status": "Paid", "amount": 99}),
+        ]
+        for pay, inv in bad:
+            with self.assertRaises(FiberError):
+                confirm_payment(Node(pay), Node(inv=inv), "h", "inv",
+                                expected_amount=100, timeout_s=0.1,
+                                poll_s=0.01)
+        ok = confirm_payment(
+            Node({"status": "Success", "amount": "0x64"}),
+            Node(inv={"status": "Paid", "amount": "100"}),
+            "h", "inv", expected_amount=100, timeout_s=0.1, poll_s=0.01)
+        self.assertEqual(ok["payment_status"], "Success")
+
+    def test_refund_success_without_amount_never_books(self):
+        class NoAmountSeller(FakeSeller):
+            def get_payment(self, payment_hash):
+                return {"status": "Success"}  # amount unverifiable
+        store, issued = fiber_store(seller=NoAmountSeller())
+        store.topup(issued["key_id"], "0.05", "t-r36")
+        with self.assertRaises(ApiError):
+            store.refund_unspent(issued["key_id"])
+        self.assertEqual(
+            store.key_status(issued["meter_key"])["balance_shannon"],
+            5_000_000)
+        self.assertIn(issued["key_id"], store._pending_refunds)
+
+    def test_parse_string_amount_same_ceiling_as_int(self):
+        from meterkey import parse_ckb_to_shannon
+        for bad in ("1000001", "999999999999999999999999", "1e3", "+1",
+                    "-1", "1_0", "0x10", ".5", "5.", "１２"):
+            with self.assertRaises(ApiError, msg=bad):
+                parse_ckb_to_shannon(bad, "amount_ckb")
+        self.assertEqual(parse_ckb_to_shannon("1000000", "x"),
+                         100_000_000_000_000)
 
 
 if __name__ == "__main__":

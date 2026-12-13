@@ -129,6 +129,11 @@ def _status_of(obj) -> str:
 
 
 def _amount_of(obj) -> int | None:
+    """Strict amount extraction: non-negative int, plain decimal string,
+    or 0x hex string (fnn convention). Anything else (bool, float,
+    negative, signed/underscored/spaced string, garbage) is None, and
+    callers expecting an amount must treat None as unverifiable —
+    never as a match."""
     if not isinstance(obj, dict):
         return None
     for key in ("amount", "amount_shannon"):
@@ -136,12 +141,13 @@ def _amount_of(obj) -> int | None:
         if isinstance(val, bool):
             continue
         if isinstance(val, int):
-            return val
+            return val if val >= 0 else None
         if isinstance(val, str):
-            try:
-                return int(val, 16) if val.startswith("0x") else int(val)
-            except ValueError:
-                continue
+            if val.startswith("0x") and len(val) > 2 and all(
+                    c in "0123456789abcdefABCDEF" for c in val[2:]):
+                return int(val, 16)
+            if val.isascii() and val.isdigit():
+                return int(val)
     inner = obj.get("invoice")
     if isinstance(inner, dict):
         return _amount_of(inner)
@@ -164,8 +170,9 @@ def confirm_payment(buyer: FiberNode, seller: FiberNode, payment_hash: str,
                              definitive=True)
         if status == "Success":
             paid_amount = _amount_of(payment)
-            if (expected_amount is not None and paid_amount is not None
-                    and paid_amount != expected_amount):
+            if expected_amount is not None and paid_amount != expected_amount:
+                # Missing/malformed amount (None) is unverifiable, not a
+                # match: never credit on Success alone.
                 raise FiberError(
                     f"fiber payment amount {paid_amount} != expected "
                     f"{expected_amount}; not crediting")
@@ -173,7 +180,7 @@ def confirm_payment(buyer: FiberNode, seller: FiberNode, payment_hash: str,
             inv_status = _status_of(inv)
             if inv_status == "Paid":
                 inv_amount = _amount_of(inv)
-                if (expected_amount is not None and inv_amount is not None
+                if (expected_amount is not None
                         and inv_amount != expected_amount):
                     raise FiberError(
                         f"seller invoice amount {inv_amount} != expected "

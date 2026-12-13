@@ -30,7 +30,7 @@ METERKEY_SELLER_TOKEN=<choose-a-token> \
 METERKEY_STATE_FILE=./meterkey-state.json \
 python3 meterkey.py --port 8765
 # open http://127.0.0.1:8765/
-python3 -m unittest test_meterkey test_fiber_settlement   # 58 tests
+python3 -m unittest test_meterkey test_fiber_settlement   # 62 tests
 ```
 
 Python 3.10+，零第三方依赖。默认只绑 `127.0.0.1`。设
@@ -70,7 +70,7 @@ Python 3.10+，零第三方依赖。默认只绑 `127.0.0.1`。设
 计量响应头：`X-MeterKey-Charged-Shannon` / `-Balance-Shannon` /
 `-Free-Remaining` / `-Invoice` / `-Low-Balance` / `-Mode`。
 
-## 计费与安全语义（已测，58 测试）
+## 计费与安全语义（已测，62 测试）
 
 - 金额全程整数 shannon；只接受普通十进制字符串/整数，拒 float/科学计数/
   下划线/亚 shannon。先扣免费额度再扣余额；坏请求扣费前校验永不误扣。

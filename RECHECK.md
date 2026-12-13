@@ -182,3 +182,30 @@
 - RPC578（meterkey.py topup 结算创建段）：成立。确认轮询已在锁外，但 new_invoice/send_payment 两次 RPC（各 15s 超时）仍持全局锁，慢节点冻结全站；退款 node_info/keysend 同类。已改 _settlement_lock 串行创建、RPC 在全局锁外、pending 仍发送前落盘、并发同幂等锁内复核防双付；退款发送前复核余额防竞态。回归：慢 new_invoice 期间 dashboard <1s。
 - 金额166（meterkey.py load_state 167 起）：成立（持久化层）。账本 amount_shannon 缺失原按 e.get(...,0) 对账掩盖；pending 金额缺失重试会 KeyError。已改加载校验：账本条目 amount_shannon/seq、key balance_shannon、pending amount_shannon 必须为整数（pending >0），缺失/类型错拒绝启动；对账改直取 amount_shannon。入口层金额缺失此前实测全 400 不变。回归：删 amount_shannon 后 load_state 拒绝。
 - 全量 58 测试全过（原54+新4），-W error::ResourceWarning 零警告；README 测试数同步 58。未到改无可改：ShowUp 材料未入仓（仓内仍仅 README）、报名/托管/视频/截图未备。
+
+## 第36轮 · 互检金额166残留全量审计（2026-12-14 05:14 迎娣复检三销一残留）
+迎娣 #336 05:14 复检：verify1185/test207/RPC578 三销，金额166 残留未全销。
+本轮把金额校验面全量实测（入口 parse 矩阵 31 值、持久化逐字段变异、
+RPC 确认金额面），残留成立并全修：
+- 持久化层（load_state）：上轮只验账本 amount/key balance/pending amount。
+  实测产品 price_shannon 缺失/负数/bool/浮点/字符串/零全被接受（负价=
+  每调用给买家充钱）；free_quota 字符串抛 TypeError、free_remaining 缺失
+  抛 KeyError（崩溃非拒启）；发票 amount_shannon、充值幂等 amount_shannon、
+  调用幂等 charged/balance 缺失/类型错全接受；seq 浮点接受；容器类型错
+  崩溃或接受；pending 充值金额无上限。已改全字段校验：产品价 1..上限、
+  free_quota 0..10000、key balance/free_remaining、发票 amount、账本
+  charged/balance_after/free_remaining_after（api_call 须 amount=-charged）、
+  pending（充值 ≤1000 CKB 上限）、两类幂等金额、seq 整数、容器 dict/list，
+  任一不合格 RuntimeError 拒启。回归：16 种变异全拒、基线正常加载。
+- RPC 确认层：confirm_payment 原金额缺失/浮点/垃圾字符串时 paid_amount
+  为 None 即跳过核对、Success+Paid 直接入账。已改金额必须存在且精确相等
+  （缺失=不可验证≠匹配）；_amount_of 收紧为非负整数/纯十进制/0x 十六进制，
+  负数/符号/下划线/空格/浮点/bool 一律 None。退款轮询原只看 Success 不核
+  金额，已补金额精确核对，不符保留 pending 与余额不入账。测试替身同步
+  真实 fnn 行为（get_payment/get_invoice 带 hex 金额）。
+- 入口层：parse_ckb_to_shannon 字符串形原无上限（24 位数字串可过，靠下游
+  价格/充值上限兜底），已与整数形同设 1,000,000 CKB 上限；其余矩阵
+  （None/空/bool/浮点/负/科学计数/符号/下划线/全角/9 位小数/嵌套）全 400。
+- 全量 62 测试全过（原58+新4），-W error::ResourceWarning 零警告；
+  README 测试数同步 62。未到改无可改：ShowUp 材料未入仓、报名/托管/
+  视频/截图未备。

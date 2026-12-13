@@ -9,6 +9,12 @@ from fiber_client import FiberError, FiberNode, pay_invoice_and_confirm
 from meterkey import ApiError, MeterKeyStore
 
 
+def _dump_state(path, state):
+    import json
+    with open(path, "w") as fh:
+        json.dump(state, fh)
+
+
 class FakeSeller:
     def __init__(self, invoice_status="Paid"):
         self.invoice_status = invoice_status
@@ -175,9 +181,10 @@ class HardeningTest(unittest.TestCase):
             self.assertTrue(store2.verify_chain()["valid"])
             # tamper persisted ledger -> load must refuse
             import json
-            state = json.load(open(path))
+            with open(path) as fh:
+                state = json.load(fh)
             state["ledger"][0]["amount_shannon"] = 999
-            json.dump(state, open(path, "w"))
+            _dump_state(path, state)
             with self.assertRaises(RuntimeError):
                 MeterKeyStore(state_file=path).load_state()
 
@@ -267,9 +274,10 @@ class RegressionTest(unittest.TestCase):
             product = store.create_product("API", "0.01", 0, ["weather"])
             issued = store.issue_key(product["product_id"], "b")
             store.topup(issued["key_id"], "0.05")
-            state = json.load(open(path))
+            with open(path) as fh:
+                state = json.load(fh)
             state["keys"][issued["key_id"]]["balance_shannon"] = 999_000_000
-            json.dump(state, open(path, "w"))
+            _dump_state(path, state)
             with self.assertRaises(RuntimeError):
                 MeterKeyStore(state_file=path).load_state()
 
@@ -288,3 +296,54 @@ class RegressionTest(unittest.TestCase):
         replay = store.call_api(issued["meter_key"], "fx",
                                 {"pair": "USD/CNY", "junk": 1}, "c-1")
         self.assertTrue(replay["idempotent_replay"])
+
+
+class MutualReviewP0Test(unittest.TestCase):
+    """Round-33: Yingdi mutual-review P0 x4 regression tests."""
+
+    def test_refund_response_lost_never_double_refunds(self):
+        class FlakySeller(FakeSeller):
+            def __init__(self):
+                super().__init__()
+                self.keysend_calls = 0
+            def send_keysend(self, pubkey, amount):
+                self.keysend_calls += 1
+                raise FiberError("response lost; outcome unknown")
+        seller = FlakySeller()
+        store, issued = fiber_store(seller=seller)
+        store.topup(issued["key_id"], "0.05", "t-r1")
+        with self.assertRaises(ApiError):
+            store.refund_unspent(issued["key_id"])
+        # Intent persisted before send; retry must refuse, not re-send.
+        self.assertIn(issued["key_id"], store._pending_refunds)
+        with self.assertRaises(ApiError):
+            store.refund_unspent(issued["key_id"])
+        self.assertEqual(seller.keysend_calls, 1)
+
+    def test_topup_invoice_without_hash_refused_before_paying(self):
+        class NoHashSeller(FakeSeller):
+            def new_invoice(self, amount, description, expiry_seconds=3600):
+                return {"invoice_address": "fibt1fakeinvoice"}
+        buyer = FakeBuyer()
+        store, issued = fiber_store(buyer=buyer, seller=NoHashSeller())
+        with self.assertRaises(ApiError):
+            store.topup(issued["key_id"], "0.05", "t-nh")
+        self.assertEqual(buyer.paid, [])  # never paid
+
+    def test_call_crash_window_never_double_charges(self):
+        store, issued = fiber_store()
+        store.topup(issued["key_id"], "0.05", "t-cw")
+        r1 = store.call_api(issued["meter_key"], "weather", {}, "c-cw")
+        bal = r1["balance_shannon"]
+        store._idempotency.clear()  # died before idempotency save
+        r2 = store.call_api(issued["meter_key"], "weather", {}, "c-cw")
+        self.assertTrue(r2["idempotent_replay"])
+        self.assertEqual(r2["balance_shannon"], bal)
+
+    def test_missing_amount_rejected_not_zero_credited(self):
+        store, issued = fiber_store()
+        for bad in (None, "", "  "):
+            with self.assertRaises(ApiError):
+                store.topup(issued["key_id"], bad, "t-bad")
+        self.assertEqual(
+            store.key_status(issued["meter_key"])["balance_shannon"], 0)

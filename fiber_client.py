@@ -12,6 +12,7 @@ balance on a failed or unconfirmed payment.
 from __future__ import annotations
 
 import json
+import math
 import time
 import urllib.error
 import urllib.request
@@ -38,7 +39,20 @@ def _hex(n: int) -> str:
 
 class FiberNode:
     def __init__(self, rpc_url: str, timeout: float = 15.0):
+        if not isinstance(rpc_url, str):
+            raise FiberError("fiber RPC URL must be a string")
+        if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+                or not math.isfinite(timeout) or not 0 < timeout <= 300):
+            raise FiberError("fiber RPC timeout must be in (0, 300] seconds")
         parsed = urlparse(rpc_url)
+        try:
+            port = parsed.port
+        except ValueError:
+            raise FiberError("fiber RPC URL has an invalid port")
+        if (parsed.username or parsed.password or parsed.query
+                or parsed.fragment or parsed.path not in ("", "/")
+                or (port is not None and not (1 <= port <= 65535))):
+            raise FiberError("fiber RPC URL must be plain http://loopback:port")
         if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
             # fnn RPC can move funds; never point this demo client at a
             # remote unauthenticated endpoint by accident. hostname is
@@ -57,7 +71,10 @@ class FiberNode:
                                      headers={"Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                payload = json.loads(resp.read().decode())
+                raw = resp.read(1_048_577)  # cap: a buggy/hostile node
+                if len(raw) > 1_048_576:    # must not OOM the demo
+                    raise FiberError(f"fiber RPC {method}: response too large")
+                payload = json.loads(raw.decode())
         except (urllib.error.URLError, TimeoutError, ValueError, OSError) as e:
             raise FiberError(f"fiber RPC {method} unreachable: {type(e).__name__}") from e
         # Validate shape BEFORE indexing: a non-dict payload (list/str/int
@@ -65,6 +82,10 @@ class FiberNode:
         # an uncaught TypeError escaping the settlement path.
         if not isinstance(payload, dict):
             raise FiberError(f"fiber RPC {method}: malformed response (not an object)")
+        if payload.get("id") != self._id:
+            # A mismatched id means this is not the answer to our request
+            # (confused/hostile endpoint); never settle on it.
+            raise FiberError(f"fiber RPC {method}: response id mismatch")
         if payload.get("error"):
             err = payload["error"]
             msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
@@ -93,7 +114,8 @@ class FiberNode:
                     expiry_seconds: int = 3600) -> dict:
         result = self._dict_call("new_invoice", {
             "amount": _hex(amount_shannon), "currency": "Fibt",
-            "description": description[:200], "expiry": _hex(expiry_seconds)})
+            "description": (description if isinstance(description, str) else "")[:200],
+            "expiry": _hex(expiry_seconds)})
         invoice = result.get("invoice_address") or result.get("invoice")
         if not invoice or not str(invoice).startswith("fibt"):
             raise FiberError("fiber new_invoice returned no fibt invoice_address")
@@ -141,8 +163,10 @@ def _amount_of(obj) -> int | None:
         if isinstance(val, bool):
             continue
         if isinstance(val, int):
-            return val if val >= 0 else None
+            return val if 0 <= val <= 10**15 else None
         if isinstance(val, str):
+            if len(val) > 40:  # int() digit limit must never escape
+                continue
             if val.startswith("0x") and len(val) > 2 and all(
                     c in "0123456789abcdefABCDEF" for c in val[2:]):
                 return int(val, 16)
@@ -161,7 +185,8 @@ def confirm_payment(buyer: FiberNode, seller: FiberNode, payment_hash: str,
 
     Used both after sending and when reconciling a pending settlement on
     retry, so an uncertain first attempt is never blindly re-paid."""
-    deadline = time.time() + timeout_s
+    poll_s = max(0.01, poll_s)
+    deadline = time.time() + max(0.0, timeout_s)
     while True:
         payment = buyer.get_payment(payment_hash)
         status = _status_of(payment)

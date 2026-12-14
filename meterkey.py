@@ -82,6 +82,8 @@ def parse_ckb_to_shannon(value, field: str) -> int:
 
 
 def shannon_to_ckb(shannon: int) -> str:
+    if isinstance(shannon, bool) or not isinstance(shannon, int):
+        raise TypeError("shannon must be an int")
     sign = "-" if shannon < 0 else ""
     whole, frac = divmod(abs(shannon), SHANNON_PER_CKB)
     return f"{sign}{whole}.{frac:08d}".rstrip("0").rstrip(".") or "0"
@@ -106,6 +108,7 @@ def _clean_text(value, field: str, max_len: int) -> str:
     if any(ord(c) in (0x061C, 0x200E, 0x200F, 0xFEFF)
            or 0x202A <= ord(c) <= 0x202E or 0x2060 <= ord(c) <= 0x2069
            or ord(c) == 0x00AD or 0xE0000 <= ord(c) <= 0xE007F
+           or ord(c) in (0x115F, 0x1160, 0x3164, 0xFFA0)  # invisible fillers
            for c in text):
         raise ApiError(400, "invalid_field", f"{field} must not contain bidirectional or zero-width controls")
     return text
@@ -160,7 +163,9 @@ class MeterKeyStore:
                  "pending_topups": {f"{k[0]}\n{k[1]}": v for k, v in self._pending_topups.items()},
                  "pending_refunds": self._pending_refunds}
         tmp = self.state_file + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
+        # State holds key hashes/balances/pending invoices: owner-only.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False); f.flush(); os.fsync(f.fileno())
         os.replace(tmp, self.state_file)
         # fsync the directory so the rename itself survives a crash.
@@ -277,6 +282,45 @@ class MeterKeyStore:
                         for f in ("charged_shannon", "balance_shannon",
                                   "free_remaining")):
                     _bad("call idempotency charged/balance")
+            for pid, p in self.products.items():
+                if not isinstance(pid, str) or not isinstance(p.get("name"), str) \
+                        or not p["name"] \
+                        or not isinstance(p.get("endpoints"), list) \
+                        or not p["endpoints"] \
+                        or any(e not in KNOWN_ENDPOINTS for e in p["endpoints"]) \
+                        or len(set(p["endpoints"])) != len(p["endpoints"]):
+                    _bad("product name/endpoints")
+            for kid, r in self.keys.items():
+                if not isinstance(kid, str) \
+                        or r.get("status") not in ("active", "revoked") \
+                        or not isinstance(r.get("product_id"), str) \
+                        or not isinstance(r.get("buyer_label"), str) \
+                        or not isinstance(r.get("key_prefix"), str):
+                    _bad("key status/product_id/labels")
+            for digest, kid in self._key_hash_index.items():
+                if not isinstance(digest, str) or not isinstance(kid, str):
+                    _bad("key hash index types")
+            for pend in self._pending_topups.values():
+                if not isinstance(pend.get("invoice"), str) \
+                        or not pend["invoice"] \
+                        or not (pend.get("payment_hash") is None
+                                or (isinstance(pend.get("payment_hash"), str)
+                                    and pend["payment_hash"])):
+                    _bad("pending topup invoice/payment_hash")
+            for pend in self._pending_refunds.values():
+                if not (pend.get("payment_hash") is None
+                        or (isinstance(pend.get("payment_hash"), str)
+                            and pend["payment_hash"])):
+                    _bad("pending refund payment_hash")
+            for coll in (self._idempotency, self._topup_idempotency,
+                         self._pending_topups):
+                for comp in coll:
+                    if not (isinstance(comp, tuple) and len(comp) == 2
+                            and all(isinstance(x, str) and x for x in comp)):
+                        _bad("idempotency composite key")
+            for inv in self.invoices.values():
+                if not isinstance(inv.get("invoice_id"), str):
+                    _bad("invoice_id")
             check = self.verify_chain()
             if not check["valid"]:
                 raise RuntimeError(f"persisted ledger chain broken at seq {check.get('broken_at_seq')}")
@@ -873,7 +917,7 @@ class MeterKeyStore:
             # Fingerprint the NORMALISED request (defaults filled, pair
             # upper-cased, unknown junk params dropped) so equivalent
             # retries replay instead of 409ing into a double charge.
-            normalised = ({"city": payload["city"]} if endpoint == "weather"
+            normalised = ({"city": payload["city"].lower()} if endpoint == "weather"
                           else {"pair": payload["pair"]})
             fingerprint = hashlib.sha256(json.dumps(
                 {"endpoint": endpoint, "params": normalised}, sort_keys=True,
@@ -902,10 +946,11 @@ class MeterKeyStore:
                                 "billing": e["billing"],
                                 "charged_shannon": e["charged_shannon"],
                                 "charged_ckb": shannon_to_ckb(e["charged_shannon"]),
-                                "balance_shannon": record["balance_shannon"],
-                                "balance_ckb": shannon_to_ckb(record["balance_shannon"]),
-                                "free_remaining": record["free_remaining"],
-                                "low_balance": False,
+                                "balance_shannon": e.get("balance_after_shannon", record["balance_shannon"]),
+                                "balance_ckb": shannon_to_ckb(e.get("balance_after_shannon", record["balance_shannon"])),
+                                "free_remaining": e.get("free_remaining_after", record["free_remaining"]),
+                                "low_balance": (e.get("free_remaining_after", 1) == 0
+                                                and e.get("balance_after_shannon", 0) < product["price_shannon"] * LOW_BALANCE_CALLS),
                                 "ledger_seq": e["seq"],
                                 "idempotent_replay": True}
             now = time.time()
@@ -916,7 +961,6 @@ class MeterKeyStore:
                 raise ApiError(429, "rate_limited",
                                f"rate limit {self.rate_limit_per_min} calls/min per key; retry later",
                                retry_after_seconds=60)
-            times.append(now)
             price = product["price_shannon"]
             if record["free_remaining"] > 0:
                 record["free_remaining"] -= 1
@@ -936,6 +980,7 @@ class MeterKeyStore:
                     shortfall_shannon=price - record["balance_shannon"],
                     free_remaining=0, topup_endpoint="POST /api/topup",
                     topup_example={"key_id": record["key_id"], "amount_ckb": "1"})
+            times.append(now)  # only successful metered calls consume quota
             invoice_id = "sim_inv_" + secrets.token_hex(8)
             invoice = {"invoice_id": invoice_id,
                        "kind": ("meterkey_metering_record" if self.fiber
@@ -1005,14 +1050,20 @@ class MeterKeyStore:
                                     "refunded_shannon": 0,
                                     "outstanding_balance_shannon": 0, "keys_issued": 0}
             for e in calls:
-                slot = per_product[e["product_id"]]
+                slot = per_product.setdefault(e["product_id"], {
+                    "calls": 0, "paid_calls": 0, "free_calls": 0,
+                    "revenue_shannon": 0, "topups_shannon": 0,
+                    "refunded_shannon": 0, "outstanding_balance_shannon": 0,
+                    "keys_issued": 0})
                 slot["calls"] += 1
                 slot["paid_calls" if e["billing"] == "paid" else "free_calls"] += 1
                 slot["revenue_shannon"] += e["charged_shannon"]
             for e in topups:
-                per_product[e["product_id"]]["topups_shannon"] += e["amount_shannon"]
+                if e["product_id"] in per_product:
+                    per_product[e["product_id"]]["topups_shannon"] += e["amount_shannon"]
             for e in refunds:
-                per_product[e["product_id"]]["refunded_shannon"] += -e["amount_shannon"]
+                if e["product_id"] in per_product:
+                    per_product[e["product_id"]]["refunded_shannon"] += -e["amount_shannon"]
             for k in self.keys.values():
                 slot = per_product[k["product_id"]]
                 slot["keys_issued"] += 1
@@ -1080,7 +1131,7 @@ button:focus-visible{outline:3px solid #005fcc;outline-offset:2px}
 <p>Pay-per-call API metering for API sellers: buyers pre-fund a channel, every
 call auto-charges a micro-amount, low balance returns HTTP 402, and the seller
 watches revenue and a per-entry ledger in real time.</p>
-<p class="banner" id="mode-banner"><strong>Checking settlement mode…</strong></p>
+<p class="banner" id="mode-banner" aria-live="polite"><strong>Checking settlement mode…</strong></p>
 
 <p><label>Seller token (only if server sets one):
 <input id="seller-token" type="password" autocomplete="off" size="24"></label>
@@ -1166,6 +1217,9 @@ async function guarded(id, fn) {
 }
 document.getElementById('b-key').onclick = () => guarded('b-key', async () => {
   const dash = (await req('GET', '/api/dashboard')).data;
+  if (!dash.products || !dash.products[0]) {
+    log('Dashboard locked: enter the seller token above and Apply first.', {}); return;
+  }
   const r = await req('POST', '/api/keys',
     {product_id: dash.products[0].product_id, buyer_label: 'demo-buyer'});
   meterKey = r.data.meter_key; keyId = r.data.key_id;
@@ -1184,7 +1238,8 @@ document.getElementById('b-fx').onclick = () => guarded('b-fx', () => callApi('f
 document.getElementById('b-topup').onclick = () => guarded('b-topup', async () => {
   if (!keyId) { log('Get a MeterKey first.', {}); return; }
   const r = await req('POST', '/api/topup', {key_id: keyId, amount_ckb: '0.05'},
-    {'Idempotency-Key': 'ui-topup-' + Date.now() + '-' + Math.random()});
+    {Authorization: 'Bearer ' + meterKey,
+     'Idempotency-Key': 'ui-topup-' + Date.now() + '-' + Math.random()});
   log('Top-up HTTP ' + r.status + ':', r.data); refresh();
 });
 document.getElementById('b-status').onclick = async () => {
@@ -1209,7 +1264,6 @@ def make_handler(store: MeterKeyStore, allowed_hosts=None):
     allowed = {h.lower() for h in (allowed_hosts or
                                     ("127.0.0.1", "localhost", "::1"))}
     class Handler(BaseHTTPRequestHandler):
-        server_version = "MeterKey"
         sys_version = ""
         timeout = 15  # slowloris: drop half-open requests
         server_version = "MeterKeyDemo/0.1"
@@ -1229,7 +1283,6 @@ def make_handler(store: MeterKeyStore, allowed_hosts=None):
             self.send_header("Connection", "close")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-MeterKey-Mode", store.mode)
-            self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Content-Security-Policy",
                              "default-src 'self'; script-src 'unsafe-inline'; "
@@ -1259,9 +1312,18 @@ def make_handler(store: MeterKeyStore, allowed_hosts=None):
         def _check_host(self):
             host = (self.headers.get("Host") or "").strip().lower()
             if host.startswith("["):  # [::1]:8765
-                name = host[1:].split("]", 1)[0]
+                name, _, port = host[1:].partition("]")
+                port = port[1:] if port.startswith(":") else port
+                if port and not (port.isascii() and port.isdigit()
+                                 and 1 <= int(port) <= 65535):
+                    raise ApiError(403, "invalid_host", "bad Host port")
             else:
-                name = host.rsplit(":", 1)[0] if ":" in host else host
+                name, sep, port = host.rpartition(":")
+                if not sep:
+                    name, port = host, ""
+                elif not (port.isascii() and port.isdigit()
+                          and 1 <= int(port) <= 65535):
+                    raise ApiError(403, "invalid_host", "bad Host port")
             if name not in allowed:
                 raise ApiError(403, "invalid_host",
                                "Host header is not a loopback name")
@@ -1282,28 +1344,37 @@ def make_handler(store: MeterKeyStore, allowed_hosts=None):
                 # Also kills form/text-plain CSRF simple requests.
                 raise ApiError(415, "unsupported_media_type",
                                "Content-Type must be application/json")
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                raise ApiError(400, "invalid_header", "Content-Length must be an integer")
-            if length < 0:
-                raise ApiError(400, "invalid_header", "Content-Length must not be negative")
+            raw_len = (self.headers.get("Content-Length") or "0").strip()
+            if not re.fullmatch(r"[0-9]+", raw_len):
+                # int() would swallow "3_7"/"+37"/unicode digits.
+                raise ApiError(400, "invalid_header", "Content-Length must be a plain integer")
+            length = int(raw_len)
             if length > 65_536:
                 raise ApiError(413, "body_too_large", "request body exceeds 64 KiB")
             raw = self.rfile.read(length) if length else b"{}"
-            if raw.count(b"[") + raw.count(b"{") > 100:
-                raise ApiError(400, "invalid_json", "JSON nesting too deep")
             try:
                 data = json.loads(raw.decode("utf-8"))
             except (ValueError, UnicodeDecodeError, RecursionError):
                 raise ApiError(400, "invalid_json", "request body must be valid JSON")
+            # Depth cap on the parsed value (brackets inside strings are
+            # data, not nesting; parser recursion is caught above).
+            stack, max_depth = [(data, 0)], 0
+            while stack:
+                node, depth = stack.pop()
+                max_depth = max(max_depth, depth)
+                if depth > 32:
+                    raise ApiError(400, "invalid_json", "JSON nesting too deep")
+                if isinstance(node, dict):
+                    stack.extend((v, depth + 1) for v in node.values())
+                elif isinstance(node, list):
+                    stack.extend((v, depth + 1) for v in node)
             if not isinstance(data, dict):
                 raise ApiError(400, "invalid_json", "request body must be a JSON object")
             return data
 
         def _raw_key(self):
             auth = self.headers.get("Authorization", "")
-            if auth.lower().startswith("bearer "):
+            if auth.lower().startswith("bearer ") and auth[7:].strip():
                 return auth[7:].strip()
             return self.headers.get("X-MeterKey")
 
@@ -1410,10 +1481,9 @@ def make_handler(store: MeterKeyStore, allowed_hosts=None):
             raw = query.get(name, [None])[0]
             if raw is None:
                 return default
-            try:
-                return int(raw)
-            except ValueError:
+            if not re.fullmatch(r"-?[0-9]+", raw.strip()):
                 raise ApiError(400, "invalid_field", f"{name} must be an integer")
+            return int(raw)
 
         def _metered(self, endpoint, params):
             result = store.call_api(self._raw_key(), endpoint, params,
@@ -1464,9 +1534,16 @@ def make_handler(store: MeterKeyStore, allowed_hosts=None):
     return Handler
 
 
+def _port(value):
+    port = int(value)
+    if not (0 <= port <= 65535):
+        raise argparse.ArgumentTypeError("port must be 0-65535")
+    return port
+
+
 def main():
     parser = argparse.ArgumentParser(description="MeterKey pay-per-call demo")
-    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--port", type=lambda v: _port(v), default=8765)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--state-file", default=os.environ.get("METERKEY_STATE_FILE"))
     args = parser.parse_args()

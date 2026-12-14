@@ -395,7 +395,23 @@ class MutualReviewP1Test(unittest.TestCase):
             class Resp:
                 def __enter__(self): return self
                 def __exit__(self, *a): pass
-                def read(self, _p=payload): return _p
+                def read(self, _n=-1, _p=payload): return _p
+            orig = fiber_client.urllib.request.urlopen
+            fiber_client.urllib.request.urlopen = lambda *a, **k: Resp()
+            try:
+                with self.assertRaises(FiberError):
+                    FiberNode("http://127.0.0.1:8227").call("node_info")
+            finally:
+                fiber_client.urllib.request.urlopen = orig
+
+    def test_rpc_response_id_mismatch_refused(self):
+        import fiber_client
+        for payload in (b'{"id": 999, "result": {}}',
+                        b'{"result": {}}'):
+            class Resp:
+                def __enter__(self): return self
+                def __exit__(self, *a): pass
+                def read(self, _n=-1, _p=payload): return _p
             orig = fiber_client.urllib.request.urlopen
             fiber_client.urllib.request.urlopen = lambda *a, **k: Resp()
             try:
@@ -674,5 +690,111 @@ class MutualCheckRound36AmountTest(unittest.TestCase):
                          100_000_000_000_000)
 
 
+class SelfCheck20261215Test(unittest.TestCase):
+    """2026-12-15 self-check 30 rounds: regressions for probe-found defects."""
+
+    def _store_key(self, free=0):
+        store = MeterKeyStore()
+        product = store.create_product("API", "0.01", free, ["weather", "fx"])
+        return store, store.issue_key(product["product_id"], "b")
+
+    def test_amount_of_huge_digit_string_is_none_not_value_error(self):
+        from fiber_client import _amount_of
+        self.assertIsNone(_amount_of({"amount": "9" * 5000}))
+        self.assertIsNone(_amount_of({"amount": "0x" + "f" * 5000}))
+        self.assertIsNone(_amount_of({"amount": 10**30}))
+        self.assertEqual(_amount_of({"amount": "0x10"}), 16)
+
+    def test_fiber_rpc_url_rejects_userinfo_query_bad_port(self):
+        for url in ("http://user:pass@127.0.0.1:8227",
+                    "http://127.0.0.1:99999",
+                    "http://127.0.0.1:8227/path?x=1",
+                    "http://127.0.0.1:8227#frag"):
+            with self.assertRaises(FiberError, msg=url):
+                FiberNode(url)
+        FiberNode("http://127.0.0.1:8227")  # ok
+
+    def test_402_does_not_consume_rate_quota_and_city_case_replays(self):
+        store, issued = self._store_key(free=0)
+        store.rate_limit_per_min = 3
+        for _ in range(5):  # all 402, never 429
+            with self.assertRaises(ApiError) as ctx:
+                store.call_api(issued["meter_key"], "weather", {})
+            self.assertEqual(ctx.exception.status, 402)
+        store2, issued2 = self._store_key(free=5)
+        store2.call_api(issued2["meter_key"], "weather",
+                        {"city": "Jining"}, "idem-case")
+        replay = store2.call_api(issued2["meter_key"], "weather",
+                                 {"city": "jining"}, "idem-case")
+        self.assertTrue(replay["idempotent_replay"])
+
+    def test_crash_replay_reports_original_balance_and_low_flag(self):
+        store, issued = self._store_key(free=0)
+        store.topup(issued["key_id"], "0.03")
+        first = store.call_api(issued["meter_key"], "weather", {}, "idem-x")
+        store._idempotency.clear()  # crash window
+        store.topup(issued["key_id"], "1")
+        replay = store.call_api(issued["meter_key"], "weather", {}, "idem-x")
+        self.assertEqual(replay["balance_shannon"],
+                         first["balance_shannon"])
+        self.assertEqual(replay["low_balance"], first["low_balance"])
+
+    def test_load_state_refuses_bad_product_key_pending_shapes(self):
+        import copy, json
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "s.json")
+            store = MeterKeyStore(state_file=path)
+            product = store.create_product("API", "0.01", 1, ["weather"])
+            issued = store.issue_key(product["product_id"], "b")
+            store.topup(issued["key_id"], "0.05")
+            with open(path, encoding="utf-8") as f:
+                base = json.load(f)
+            muts = [
+                lambda st: list(st["products"].values())[0].update(
+                    endpoints=["evil"]),
+                lambda st: list(st["keys"].values())[0].pop("status"),
+                lambda st: st.update(key_hash_index={
+                    list(st["key_hash_index"])[0]: ["x"]}),
+                lambda st: st.update(pending_topups={"k\nidem": {
+                    "invoice": 123, "payment_hash": 456,
+                    "amount_shannon": 100}}),
+            ]
+            for mut in muts:
+                state = copy.deepcopy(base)
+                mut(state)
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(state, f)
+                with self.assertRaises(RuntimeError):
+                    MeterKeyStore(state_file=path).load_state()
+            # state file is owner-only
+            store._save_locked()
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
+    def test_dashboard_ui_topup_sends_buyer_key_and_guards_lock(self):
+        from meterkey import DASHBOARD_HTML
+        topup_js = DASHBOARD_HTML.split("getElementById('b-topup')")[1].split("b-status")[0]
+        self.assertIn("Authorization", topup_js)
+        self.assertIn("dash.products", DASHBOARD_HTML)
+        self.assertIn('aria-live="polite"', DASHBOARD_HTML)
+
+
+class TestClientGuardsRound2(unittest.TestCase):
+    def test_bad_url_timeout_and_shannon_types(self):
+        import fiber_client as fc
+        import meterkey as mk
+        for bad in (123, None):
+            with self.assertRaises(fc.FiberError):
+                fc.FiberNode(bad)
+        for bad_t in (0, -1, float("nan"), float("inf"), True, "15"):
+            with self.assertRaises(fc.FiberError):
+                fc.FiberNode("http://127.0.0.1:8227", timeout=bad_t)
+        with self.assertRaises(TypeError):
+            mk.shannon_to_ckb(True)
+        with self.assertRaises(TypeError):
+            mk.shannon_to_ckb(1.5)
+        self.assertEqual(mk.shannon_to_ckb(100000000), "1")
+
+
 if __name__ == "__main__":
     unittest.main()
+

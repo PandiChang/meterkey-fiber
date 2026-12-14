@@ -30,7 +30,7 @@ METERKEY_SELLER_TOKEN=<choose-a-token> \
 METERKEY_STATE_FILE=./meterkey-state.json \
 python3 meterkey.py --port 8765
 # open http://127.0.0.1:8765/
-python3 -m unittest test_meterkey test_fiber_settlement   # 62 tests
+python3 -m unittest test_meterkey test_fiber_settlement   # 70 tests
 ```
 
 Python 3.10+，零第三方依赖。默认只绑 `127.0.0.1`。设
@@ -70,7 +70,7 @@ Python 3.10+，零第三方依赖。默认只绑 `127.0.0.1`。设
 计量响应头：`X-MeterKey-Charged-Shannon` / `-Balance-Shannon` /
 `-Free-Remaining` / `-Invoice` / `-Low-Balance` / `-Mode`。
 
-## 计费与安全语义（已测，62 测试）
+## 计费与安全语义（已测，70 测试）
 
 - 金额全程整数 shannon；只接受普通十进制字符串/整数，拒 float/科学计数/
   下划线/亚 shannon。先扣免费额度再扣余额；坏请求扣费前校验永不误扣。
@@ -78,7 +78,7 @@ Python 3.10+，零第三方依赖。默认只绑 `127.0.0.1`。设
 - 幂等：同 key 同（规范化）参数重放不重复扣/充，跨重启仍有效；异参 409。
 - 并发单锁串行化：余额够一次时 10 并发恰 1 成功；同幂等并发恰 1 笔。
 - 守恒：`充值 = 收入 + 未花余额 + 已退款`。
-- 单 key 限流 600/分钟（重放不占配额，429 带 Retry-After）；POST 须
+- 单 key 限流 600/分钟（重放与 402 不占配额，429 带 Retry-After）；POST 须
   `application/json`、同源 Origin 校验（防 CSRF）；连接超时 15s；
   chunked 明确 400；请求体 64KiB；CSP/X-Frame-Options/nosniff。
 - 结算不确定性：pending 结算记录落盘，重试对账同一 payment_hash；

@@ -4,6 +4,10 @@
 自动扣微额，免费额度先行，余额不足返回 HTTP 402 并给出充值指引，充值后
 自动恢复；卖家仪表盘实时看调用数、收入、热门接口与逐条可核的哈希链账本。
 
+Hosted interface（静态托管界面，截图+58s 视频+运行说明，simulated/mock 明示）：
+https://pandichang.github.io/meterkey-fiber/
+Video：https://pandichang.github.io/meterkey-fiber/demo-meterkey-58s.mp4
+
 ## Two settlement modes / 两种结算模式（明示）
 
 - **`fiber_testnet`（真结算）**：充值经真实 Fiber testnet 支付通道结算——

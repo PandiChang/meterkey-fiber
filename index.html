@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MeterKey — pay-per-call API metering, prepaid over Fiber</title>
+<meta name="description" content="MeterKey lets API sellers charge per call without cards or subscriptions: buyers pre-top-up over a Fiber payment channel, each call meters the prepaid balance, empty balance returns HTTP 402.">
+<style>
+:root{color-scheme:light dark}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;line-height:1.55;background:#0b1020;color:#e8ecf8}
+main{max-width:960px;margin:0 auto;padding:32px 20px 64px}
+h1{font-size:2.2rem;margin:.2em 0}
+h2{margin-top:2em}
+.tag{color:#9fb3ff;font-weight:600}
+.zh{color:#b9c4e8}
+.card{background:#141b36;border:1px solid #2a3560;border-radius:14px;padding:18px 20px;margin:18px 0}
+.warn{border-color:#8a6d1f;background:#2a2110}
+code,pre{background:#0d1430;border-radius:8px}
+code{padding:.1em .35em}
+pre{padding:14px;overflow-x:auto}
+img,video{max-width:100%;border-radius:12px;border:1px solid #2a3560}
+figure{margin:18px 0}
+figcaption{color:#b9c4e8;font-size:.92rem;margin-top:6px}
+a{color:#8fb0ff}
+ul{padding-left:1.2em}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px}
+</style>
+</head>
+<body>
+<main>
+<p class="tag">Fiber Network hackathon entry · testnet, no real money</p>
+<h1>MeterKey</h1>
+<p><strong>Pay-per-call API metering, prepaid over Fiber — no cards, no subscriptions.</strong></p>
+<p class="zh">MeterKey——经 Fiber 预付值的按次 API 计费钥匙：不用绑卡、不用订阅。</p>
+
+<div class="card warn">
+<strong>Honesty label / 诚实标注:</strong> this page is a static hosted interface
+(screenshots + video + run instructions). The live product is the one-command
+local demo below. Weather/FX data is mock and labelled <code>data_source:"mock"</code>.
+The zero-setup mode is <code>simulated</code> and never claims on-chain settlement;
+real Fiber <em>testnet</em> settlement is implemented and was exercised end-to-end
+(two fnn nodes, direct channel, invoice paid and amount-verified before credit).
+<br><span class="zh">本页是静态托管界面（截图+视频+运行说明）；活产品是下面一条命令的本地 demo。
+天气/汇率是 mock 数据并已标注；零配置 simulated 模式明示、绝不冒充链上结算；
+真 Fiber 测试网结算已实现并端到端实测。</span>
+</div>
+
+<h2>Demo video (58s, captions EN)</h2>
+<video controls preload="metadata" poster="screenshots/01-buyer-flow.png">
+  <source src="demo-meterkey-58s.mp4" type="video/mp4">
+  <track kind="captions" src="demo.vtt" srclang="en" label="English" default>
+  Your browser does not support the video tag.
+</video>
+
+<h2>How it works</h2>
+<div class="grid">
+<div class="card"><strong>1. Buyer gets a key</strong><br>Seconds, no card. 3 free calls on the seed product (0.01 CKB/call after that).
+<br><span class="zh">买家秒拿钥匙，种子商品 3 次免费，之后 0.01 CKB/次。</span></div>
+<div class="card"><strong>2. Empty balance → HTTP 402</strong><br>With the shortfall and top-up instructions. Same key reactivates automatically after top-up.
+<br><span class="zh">余额不足返回 402 并给差额与充值指引，充值后同钥匙自动恢复。</span></div>
+<div class="card"><strong>3. Top-up settles over Fiber</strong><br>Seller fnn issues an invoice; buyer fnn pays over the channel. Credit only on payment Success <em>and</em> seller invoice Paid with exact amount match.
+<br><span class="zh">卖家节点开 invoice、买家节点经通道付款；付款成功+发票已付+金额精确一致才入账。</span></div>
+<div class="card"><strong>4. Seller sees everything</strong><br>Dashboard + hash-chained, auditable ledger. Unspent balance refunds by keysend.
+<br><span class="zh">卖家仪表盘+哈希链可核账本；未花余额可 keysend 退回。</span></div>
+</div>
+<p>Per-call deduction is a prepaid hash-chained ledger by design (per-call channel
+payments were rejected: latency/failure surface at micro amounts). Integer shannon
+accounting, idempotency keys, single-lock concurrency, seller-token auth,
+loopback-only RPC with response-id validation; <strong>70 tests</strong>, zero dependencies.</p>
+
+<h2>Run it (one command)</h2>
+<pre>git clone https://github.com/PandiChang/meterkey-fiber
+cd meterkey-fiber
+python3 meterkey.py --port 8765        # simulated mode, zero setup
+# open http://127.0.0.1:8765/
+python3 -m unittest test_meterkey test_fiber_settlement   # 70 tests</pre>
+<p>Real Fiber testnet mode: see the <a href="https://github.com/PandiChang/meterkey-fiber#readme">README</a>
+(two local fnn nodes + seller token + state file; testnet CKB has no real-money value).</p>
+
+<h2>Screenshots</h2>
+<figure><img src="screenshots/01-buyer-flow.png" alt="Buyer flow: key, free calls, 402, top-up, paid call (simulated mode labelled)">
+<figcaption>Buyer flow — simulated mode labelled on screen. 买家流（simulated 明示）。</figcaption></figure>
+<figure><img src="screenshots/02-seller-dashboard.png" alt="Seller dashboard with calls, revenue and hash-chained ledger">
+<figcaption>Seller dashboard + hash-chained ledger. 卖家仪表盘与哈希链账本。</figcaption></figure>
+<figure><img src="screenshots/03-fiber-testnet-evidence.png" alt="Real Fiber testnet settlement evidence">
+<figcaption>Real Fiber testnet settlement evidence (testnet CKB, no real money). 真测试网结算证据。</figcaption></figure>
+<figure><img src="screenshots/04-how-it-works.png" alt="How MeterKey works diagram">
+<figcaption>How it works. 原理图。</figcaption></figure>
+
+<h2>Links</h2>
+<ul>
+<li>Repository: <a href="https://github.com/PandiChang/meterkey-fiber">github.com/PandiChang/meterkey-fiber</a></li>
+<li>Video file: <a href="demo-meterkey-58s.mp4">demo-meterkey-58s.mp4</a> (58s)</li>
+</ul>
+<p class="zh">个人参赛：Pandi Chang。奖池口径 $20,000 USD（官方公告），本页不构成收益承诺。</p>
+</main>
+</body>
+</html>

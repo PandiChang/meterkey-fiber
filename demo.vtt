@@ -1,0 +1,16 @@
+WEBVTT
+
+00:00:00.000 --> 00:00:08.000
+MeterKey: pay-per-call API metering, prepaid over Fiber — no cards, no subscriptions.
+
+00:00:08.000 --> 00:00:20.000
+A buyer gets a key in seconds. Three free calls, then HTTP 402 with top-up instructions.
+
+00:00:20.000 --> 00:00:35.000
+Top-up settles over a real Fiber testnet channel. Credit only on payment Success, invoice Paid, exact amount match.
+
+00:00:35.000 --> 00:00:48.000
+Same key reactivates automatically. Sellers see a dashboard and a hash-chained, auditable ledger.
+
+00:00:48.000 --> 00:00:58.000
+Unspent balance refunds by keysend. 70 tests, one-command demo, simulated mode clearly labelled.
